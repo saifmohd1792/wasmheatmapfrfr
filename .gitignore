@@ -1,0 +1,19 @@
+# Environment variables — never commit secrets
+.env
+.env.*
+!.env.example
+
+# Dependencies
+node_modules/
+
+# Build outputs
+dist/
+packages/engine-wasm/pkg/
+packages/engine-wasm/target/
+
+# Coverage
+coverage/
+
+# OS
+.DS_Store
+Thumbs.db

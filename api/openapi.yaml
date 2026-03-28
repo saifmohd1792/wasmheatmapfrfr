@@ -1,0 +1,819 @@
+openapi: "3.0.3"
+
+info:
+  title: Wasm Heatmap Tracker API
+  version: "1.0.0"
+  description: |
+    Backend API for the Wasm Heatmap Tracker Shopify app.
+
+    ## Authentication
+    Every endpoint requires a store-scoped Bearer token issued when a merchant
+    installs the app.  Pass it in the `Authorization` header:
+
+    ```
+    Authorization: Bearer <collect_token>
+    ```
+
+    The token is validated against the `stores` table; a token cannot be used
+    for a different `storeId`.
+
+    ## CORS
+    Requests from Shopify storefront origins are allowed.  The server mirrors
+    the `Origin` header back in `Access-Control-Allow-Origin` only for known
+    store domains.  `Content-Type` and `Authorization` are included in
+    `Access-Control-Allow-Headers`.
+
+    ## Rate Limiting
+    `POST /api/heatmap/collect` is limited to **10 requests per second per
+    store** (keyed on `storeId`, falling back to client IP for unauthenticated
+    traffic).
+
+    When the limit is exceeded the server returns `429 Too Many Requests` and
+    sets the standard `RateLimit-*` headers (RFC 6585) plus `Retry-After`:
+
+    | Header | Description |
+    |---|---|
+    | `RateLimit-Limit` | Maximum requests in the current window |
+    | `RateLimit-Remaining` | Requests remaining in the current window |
+    | `RateLimit-Reset` | Unix timestamp when the window resets |
+    | `Retry-After` | Seconds to wait before retrying |
+
+    **Backoff strategy**: wait at least the number of seconds indicated by
+    `Retry-After`, then retry with exponential backoff (base 1 s, max 30 s).
+
+servers:
+  - url: http://localhost:3000
+    description: Local development server
+  - url: https://api.your-heatmap-app.com
+    description: Production server
+
+# ── Security schemes ──────────────────────────────────────────────────────────
+
+components:
+  securitySchemes:
+    BearerAuth:
+      type: http
+      scheme: bearer
+      bearerFormat: opaque
+      description: |
+        Store-scoped collect token.  Issued when a merchant installs the app.
+        Must be paired with the matching `storeId`.
+
+  # ── Reusable schemas ────────────────────────────────────────────────────────
+
+  schemas:
+
+    # ── Request / ingestion ─────────────────────────────────────────────────
+
+    CollectSuccess:
+      type: object
+      required: [ok]
+      properties:
+        ok:
+          type: boolean
+          example: true
+
+    # ── Grid data ───────────────────────────────────────────────────────────
+
+    GridStats:
+      type: object
+      description: |
+        Lightweight stats embedded in the `GET /api/heatmap/{storeId}` response.
+        Derived from the same LE buffer as `HeatmapStats` but contains only
+        the subset needed to render the heatmap overlay.
+      required:
+        - totalClicks
+        - totalMoves
+        - maxHeat
+        - avgHeat
+        - topRegions
+      properties:
+        totalClicks:
+          type: integer
+          minimum: 0
+          example: 4821
+        totalMoves:
+          type: integer
+          minimum: 0
+          example: 29105
+        maxHeat:
+          type: number
+          format: float
+          minimum: 0
+          example: 312.6
+        avgHeat:
+          type: number
+          format: float
+          minimum: 0
+          example: 4.17
+        topRegions:
+          type: array
+          maxItems: 10
+          items:
+            $ref: "#/components/schemas/TopRegion"
+
+    GridData:
+      type: object
+      description: |
+        Reconstructed heatmap grid for a single store.
+
+        `gridData` is a **base64-encoded little-endian `Uint32Array`** where
+        pairs of `u32` values represent `[clicks, moves]` for each cell,
+        in row-major order.
+
+        Decoded length in bytes = `gridWidth * gridHeight * 8`
+        (2 × u32 × 4 bytes each).
+
+        Cell index → `(row, col)`: `row = floor(i / gridWidth)`, `col = i % gridWidth`.
+      required:
+        - gridData
+        - gridWidth
+        - gridHeight
+        - cellSize
+        - lastUpdated
+        - sessionCount
+        - totalEvents
+        - stats
+      properties:
+        gridData:
+          type: string
+          format: byte
+          description: |
+            Base64-encoded LE Uint32Array — interleaved `[clicks_0, moves_0,
+            clicks_1, moves_1, …]` values for every grid cell.
+          example: "AAAAAAAAAAAAAAAAAAAA..."
+        gridWidth:
+          type: integer
+          minimum: 1
+          maximum: 256
+          description: Number of grid columns (derived from viewport width ÷ cellSize).
+          example: 80
+        gridHeight:
+          type: integer
+          minimum: 1
+          maximum: 256
+          description: Number of grid rows (derived from viewport height ÷ cellSize).
+          example: 56
+        cellSize:
+          type: integer
+          enum: [16]
+          description: Fixed pixel size of each grid cell (always 16 px).
+          example: 16
+        lastUpdated:
+          type: string
+          format: date-time
+          nullable: true
+          description: |
+            ISO 8601 timestamp of the most recent session included in the
+            merged grid.  `null` when no sessions exist for the store.
+          example: "2026-03-28T12:34:56.789Z"
+        sessionCount:
+          type: integer
+          minimum: 0
+          description: Number of sessions merged into this grid.
+          example: 47
+        totalEvents:
+          type: string
+          description: |
+            Total number of click + move events across all merged sessions,
+            serialised as a decimal string (BigInt-safe).
+          example: "33926"
+        stats:
+          $ref: "#/components/schemas/GridStats"
+
+    # ── Statistics ──────────────────────────────────────────────────────────
+
+    TopRegion:
+      type: object
+      description: A single hot region in the grid, sorted descending by `heatValue`.
+      required:
+        - gridRow
+        - gridCol
+        - heatValue
+        - clickCount
+        - estimatedElement
+      properties:
+        gridRow:
+          type: integer
+          minimum: 0
+          description: Zero-based grid row (y-axis).
+          example: 3
+        gridCol:
+          type: integer
+          minimum: 0
+          description: Zero-based grid column (x-axis).
+          example: 12
+        heatValue:
+          type: number
+          format: float
+          minimum: 0
+          description: |
+            Heat score: `clicks × 1.0 + moves × 0.2`, rounded to 4 decimal
+            places.
+          example: 47.4
+        clickCount:
+          type: integer
+          minimum: 0
+          description: Raw click count for this cell.
+          example: 42
+        estimatedElement:
+          type: string
+          enum:
+            - "Hero/Header"
+            - "Product Cards"
+            - "Sidebar"
+            - "Main Content"
+            - "Navigation"
+            - "Footer/CTA"
+            - "Unknown"
+          description: |
+            Best-effort page-element label derived from the cell's position
+            within the grid.  Treat as advisory only.
+          example: "Product Cards"
+
+    HeatmapStats:
+      type: object
+      description: |
+        Aggregated heatmap statistics for a store, computed from the merged
+        LE buffer.
+
+        **Invariants:**
+        - `averageHeat` ≤ `maxHeatValue`
+        - `scrollDepthAvg` ∈ [0, 100]
+        - `topRegions` is sorted descending by `heatValue`, length ≤ 10
+        - All numeric fields ≥ 0
+      required:
+        - totalClicks
+        - totalMoves
+        - maxHeatValue
+        - averageHeat
+        - topRegions
+        - scrollDepthAvg
+        - sessionCount
+        - timestampGenerated
+      properties:
+        totalClicks:
+          type: integer
+          minimum: 0
+          description: Total number of click events across all merged sessions.
+          example: 4821
+        totalMoves:
+          type: integer
+          minimum: 0
+          description: Total number of pointer-move events across all merged sessions.
+          example: 29105
+        maxHeatValue:
+          type: number
+          format: float
+          minimum: 0
+          description: |
+            Highest heat value of any single cell.  Heat formula:
+            `clicks × 1.0 + moves × 0.2`, rounded to 4 decimal places.
+          example: 312.6
+        averageHeat:
+          type: number
+          format: float
+          minimum: 0
+          description: |
+            Mean heat value over ALL grid cells (including zero cells),
+            clamped to [0, maxHeatValue], rounded to 4 decimal places.
+          example: 4.1700
+        topRegions:
+          type: array
+          maxItems: 10
+          description: |
+            Up to 10 hottest cells, sorted descending by `heatValue`.
+            Ties broken by `clickCount` (higher first).
+            Empty when the store has no session data.
+          items:
+            $ref: "#/components/schemas/TopRegion"
+        scrollDepthAvg:
+          type: number
+          format: float
+          minimum: 0
+          maximum: 100
+          description: |
+            Estimated scroll depth in percent [0, 100].  Derived from the
+            deepest grid row that has any recorded events.  0 = no activity;
+            100 = activity reached the bottom row.
+          example: 68.75
+        sessionCount:
+          type: integer
+          minimum: 0
+          description: Number of sessions contributing to these statistics.
+          example: 47
+        timestampGenerated:
+          type: string
+          format: date-time
+          description: ISO 8601 timestamp of when these statistics were computed.
+          example: "2026-03-28T12:35:00.000Z"
+
+    # ── Error responses ─────────────────────────────────────────────────────
+
+    ErrorResponse:
+      type: object
+      required: [error]
+      description: Standard error envelope returned on all 4xx / 5xx responses.
+      properties:
+        error:
+          type: string
+          description: Human-readable description of the error.
+          example: "Invalid sessionId: must be a UUID v4"
+        code:
+          type: string
+          description: |
+            Optional machine-readable error code.  Present on selected errors
+            where the client may need to branch on the specific cause.
+          example: "RATE_LIMIT_EXCEEDED"
+        details:
+          type: object
+          additionalProperties: true
+          description: |
+            Optional structured details providing additional diagnostic
+            information (e.g. field-level validation failures).
+          example:
+            field: "sessionId"
+            received: "not-a-uuid"
+
+  # ── Reusable responses ───────────────────────────────────────────────────
+
+  responses:
+    Unauthorized:
+      description: |
+        Missing or invalid `Authorization` header, or the token does not match
+        the `storeId`.
+      headers:
+        WWW-Authenticate:
+          schema:
+            type: string
+          example: 'Bearer realm="heatmap-api"'
+      content:
+        application/json:
+          schema:
+            $ref: "#/components/schemas/ErrorResponse"
+          examples:
+            missing_header:
+              summary: Authorization header absent
+              value:
+                error: "Missing or invalid Authorization header (expected: Bearer <token>)"
+            invalid_credentials:
+              summary: Token / storeId mismatch
+              value:
+                error: "Invalid store credentials"
+
+    BadRequest:
+      description: One or more request parameters or the request body are invalid.
+      content:
+        application/json:
+          schema:
+            $ref: "#/components/schemas/ErrorResponse"
+
+    PayloadTooLarge:
+      description: Request body exceeds the 10 MB limit.
+      content:
+        application/json:
+          schema:
+            $ref: "#/components/schemas/ErrorResponse"
+          example:
+            error: "Payload too large: 11534336 B exceeds 10 MB limit"
+
+    TooManyRequests:
+      description: Rate limit exceeded (10 req/s per store).
+      headers:
+        RateLimit-Limit:
+          schema:
+            type: integer
+          description: Maximum requests per window.
+          example: 10
+        RateLimit-Remaining:
+          schema:
+            type: integer
+          description: Requests remaining in the current window.
+          example: 0
+        RateLimit-Reset:
+          schema:
+            type: integer
+          description: Unix timestamp when the current window resets.
+        Retry-After:
+          schema:
+            type: integer
+          description: Seconds to wait before retrying.
+          example: 1
+      content:
+        application/json:
+          schema:
+            $ref: "#/components/schemas/ErrorResponse"
+          example:
+            error: "Rate limit exceeded: maximum 10 requests per second per store"
+
+    NotFound:
+      description: |
+        No heatmap data exists for the requested store.  The body is a
+        zero-value `HeatmapStats` or `GridData` object (not an error envelope)
+        so callers can render an empty state without special-casing 404.
+      content:
+        application/json:
+          schema:
+            oneOf:
+              - $ref: "#/components/schemas/HeatmapStats"
+              - $ref: "#/components/schemas/GridData"
+
+    InternalServerError:
+      description: Unexpected server or database error.
+      content:
+        application/json:
+          schema:
+            $ref: "#/components/schemas/ErrorResponse"
+          example:
+            error: "Failed to reconstruct heatmap data"
+
+  # ── Reusable parameters ──────────────────────────────────────────────────
+
+  parameters:
+    storeIdPath:
+      name: storeId
+      in: path
+      required: true
+      description: |
+        Shopify store identifier.  Alphanumerics, dots, hyphens, and
+        underscores; 1–255 characters.  Typically `mystore.myshopify.com`.
+      schema:
+        type: string
+        pattern: "^[a-zA-Z0-9][a-zA-Z0-9._-]{0,253}$"
+        minLength: 1
+        maxLength: 255
+      example: "mystore.myshopify.com"
+
+    storeIdQuery:
+      name: storeId
+      in: query
+      required: true
+      description: |
+        Shopify store identifier.  Used to key the rate limiter and to
+        validate the Bearer token before the store ID is parsed from the body.
+      schema:
+        type: string
+        pattern: "^[a-zA-Z0-9][a-zA-Z0-9._-]{0,253}$"
+        minLength: 1
+        maxLength: 255
+      example: "mystore.myshopify.com"
+
+# ── Global security (all endpoints require BearerAuth unless overridden) ──────
+
+security:
+  - BearerAuth: []
+
+# ── Paths ─────────────────────────────────────────────────────────────────────
+
+paths:
+
+  # ── POST /api/heatmap/collect ────────────────────────────────────────────────
+
+  /api/heatmap/collect:
+    post:
+      operationId: collectHeatmap
+      summary: Ingest compressed heatmap grid data
+      description: |
+        Receives a **zstd-compressed binary heatmap grid** from the in-browser
+        Wasm pixel and persists it as a new session for the given store.
+
+        The request body is a raw `application/octet-stream` payload
+        containing the compressed output of the Wasm engine (a little-endian
+        `Uint32Array` of interleaved `[clicks, moves]` pairs, one per grid
+        cell).
+
+        On success the grid and stats caches for the store are invalidated so
+        subsequent `GET` requests reflect the new session.
+
+        ### Rate limit
+        10 requests per second per `storeId`.  Excess requests receive `429`
+        with `Retry-After` and `RateLimit-*` headers.
+
+        ### Payload constraints
+        | Parameter | Constraint |
+        |---|---|
+        | Body size | ≤ 10 MB (compressed) |
+        | `sessionId` | UUID v4 |
+        | `timestamp` | Positive Unix millisecond timestamp |
+        | `viewportWidth` / `viewportHeight` | Integer in [1, 4096] |
+      tags: [Heatmap]
+      security:
+        - BearerAuth: []
+      parameters:
+        - $ref: "#/components/parameters/storeIdQuery"
+        - name: sessionId
+          in: query
+          required: true
+          description: UUID v4 that uniquely identifies this browsing session.
+          schema:
+            type: string
+            format: uuid
+          example: "550e8400-e29b-41d4-a716-446655440000"
+        - name: timestamp
+          in: query
+          required: true
+          description: |
+            Unix timestamp of when the session ended, in **milliseconds**.
+            Must be a positive finite number.
+          schema:
+            type: integer
+            format: int64
+            minimum: 1
+          example: 1743163200000
+        - name: viewportWidth
+          in: query
+          required: true
+          description: Browser viewport width in CSS pixels (1–4096).
+          schema:
+            type: integer
+            minimum: 1
+            maximum: 4096
+          example: 1280
+        - name: viewportHeight
+          in: query
+          required: true
+          description: Browser viewport height in CSS pixels (1–4096).
+          schema:
+            type: integer
+            minimum: 1
+            maximum: 4096
+          example: 896
+      requestBody:
+        required: true
+        description: |
+          Zstd-compressed little-endian `Uint32Array` grid.  Maximum 10 MB
+          compressed.
+        content:
+          application/octet-stream:
+            schema:
+              type: string
+              format: binary
+              maxLength: 10485760
+      responses:
+        "200":
+          description: Session accepted and persisted.
+          headers:
+            X-Session-ID:
+              schema:
+                type: string
+                format: uuid
+              description: |
+                Echo of the accepted `sessionId` query parameter.
+              example: "550e8400-e29b-41d4-a716-446655440000"
+            Content-Type:
+              schema:
+                type: string
+              example: "application/json; charset=utf-8"
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/CollectSuccess"
+              example:
+                ok: true
+        "400":
+          $ref: "#/components/responses/BadRequest"
+        "401":
+          $ref: "#/components/responses/Unauthorized"
+        "413":
+          $ref: "#/components/responses/PayloadTooLarge"
+        "429":
+          $ref: "#/components/responses/TooManyRequests"
+        "500":
+          $ref: "#/components/responses/InternalServerError"
+      x-code-samples:
+        - lang: Shell
+          label: "curl"
+          source: |
+            # Compress a raw grid file and POST it
+            curl -X POST \
+              "http://localhost:3000/api/heatmap/collect\
+            ?storeId=mystore.myshopify.com\
+            &sessionId=550e8400-e29b-41d4-a716-446655440000\
+            &timestamp=1743163200000\
+            &viewportWidth=1280\
+            &viewportHeight=896" \
+              -H "Authorization: Bearer <your_collect_token>" \
+              -H "Content-Type: application/octet-stream" \
+              --data-binary @grid.zst
+
+  # ── GET /api/heatmap/{storeId} ───────────────────────────────────────────────
+
+  /api/heatmap/{storeId}:
+    get:
+      operationId: getHeatmap
+      summary: Fetch reconstructed heatmap grid data
+      description: |
+        Returns the merged heatmap grid for a store by reconstructing and
+        accumulating up to 1 000 of its most recent sessions.
+
+        The `gridData` field is a **base64-encoded little-endian `Uint32Array`**:
+
+        ```
+        decode base64 → ArrayBuffer (length = gridWidth × gridHeight × 8)
+        view as Uint32Array → [clicks_0, moves_0, clicks_1, moves_1, …]
+        ```
+
+        ### Caching
+        Responses are cached for **60 seconds** per store (Redis).
+
+        | Header | Value |
+        |---|---|
+        | `Cache-Control` | `public, max-age=60` |
+        | `X-Cache` | `HIT` or `MISS` |
+
+        A `404` body contains a zero-value grid object (empty `gridData`)
+        rather than an error envelope, allowing callers to render an empty
+        heatmap overlay without special-casing the status code.
+      tags: [Heatmap]
+      security:
+        - BearerAuth: []
+      parameters:
+        - $ref: "#/components/parameters/storeIdPath"
+      responses:
+        "200":
+          description: Merged grid returned successfully.
+          headers:
+            Cache-Control:
+              schema:
+                type: string
+              example: "public, max-age=60"
+            X-Cache:
+              schema:
+                type: string
+                enum: [HIT, MISS]
+              description: Indicates whether the response was served from Redis.
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/GridData"
+              example:
+                gridData: "AAAAAAAAAAAAAAAAAAAAAAAAAA=="
+                gridWidth: 80
+                gridHeight: 56
+                cellSize: 16
+                lastUpdated: "2026-03-28T12:34:56.789Z"
+                sessionCount: 47
+                totalEvents: "33926"
+                stats:
+                  totalClicks: 4821
+                  totalMoves: 29105
+                  maxHeat: 312.6
+                  avgHeat: 4.17
+                  topRegions:
+                    - gridRow: 3
+                      gridCol: 12
+                      heatValue: 47.4
+                      clickCount: 42
+                      estimatedElement: "Product Cards"
+                    - gridRow: 1
+                      gridCol: 5
+                      heatValue: 31.2
+                      clickCount: 28
+                      estimatedElement: "Hero/Header"
+        "400":
+          $ref: "#/components/responses/BadRequest"
+        "401":
+          $ref: "#/components/responses/Unauthorized"
+        "404":
+          $ref: "#/components/responses/NotFound"
+        "500":
+          $ref: "#/components/responses/InternalServerError"
+      x-code-samples:
+        - lang: Shell
+          label: "curl"
+          source: |
+            curl -X GET \
+              "http://localhost:3000/api/heatmap/mystore.myshopify.com" \
+              -H "Authorization: Bearer <your_collect_token>"
+
+  # ── GET /api/heatmap/{storeId}/stats ─────────────────────────────────────────
+
+  /api/heatmap/{storeId}/stats:
+    get:
+      operationId: getHeatmapStats
+      summary: Fetch aggregated heatmap statistics
+      description: |
+        Returns rich aggregated statistics for a store's heatmap data,
+        including heat totals, top regions, and estimated scroll depth.
+
+        Statistics are computed from the same merged LE buffer used by
+        `GET /api/heatmap/{storeId}` but expose a richer object suited for
+        analytics dashboards.
+
+        ### Heat formula
+        ```
+        heat(cell) = clicks × 1.0 + moves × 0.2
+        ```
+
+        ### Caching
+        Responses are cached for **5 minutes** per store (Redis).
+
+        | Header | Value |
+        |---|---|
+        | `Cache-Control` | `public, max-age=300` |
+        | `X-Cache` | `HIT` or `MISS` |
+
+        A `404` body contains a zero-value `HeatmapStats` object rather than
+        an error envelope.
+
+        ### Date filtering (`dateFrom` / `dateTo`)
+        Optional ISO 8601 date strings.  When provided, only sessions whose
+        `received_at` falls within the range are included in the merge.
+        Omitting either bound is equivalent to "no lower/upper limit".
+      tags: [Heatmap]
+      security:
+        - BearerAuth: []
+      parameters:
+        - $ref: "#/components/parameters/storeIdPath"
+        - name: dateFrom
+          in: query
+          required: false
+          description: |
+            Start of the date range (inclusive), ISO 8601 date or date-time.
+            Omit to include all sessions from the beginning of time.
+          schema:
+            type: string
+            format: date-time
+          example: "2026-03-01T00:00:00Z"
+        - name: dateTo
+          in: query
+          required: false
+          description: |
+            End of the date range (inclusive), ISO 8601 date or date-time.
+            Omit to include all sessions up to now.
+          schema:
+            type: string
+            format: date-time
+          example: "2026-03-28T23:59:59Z"
+      responses:
+        "200":
+          description: Statistics computed and returned successfully.
+          headers:
+            Cache-Control:
+              schema:
+                type: string
+              example: "public, max-age=300"
+            X-Cache:
+              schema:
+                type: string
+                enum: [HIT, MISS]
+              description: Indicates whether the response was served from Redis.
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/HeatmapStats"
+              example:
+                totalClicks: 4821
+                totalMoves: 29105
+                maxHeatValue: 312.6
+                averageHeat: 4.1700
+                topRegions:
+                  - gridRow: 3
+                    gridCol: 12
+                    heatValue: 47.4
+                    clickCount: 42
+                    estimatedElement: "Product Cards"
+                  - gridRow: 1
+                    gridCol: 5
+                    heatValue: 31.2
+                    clickCount: 28
+                    estimatedElement: "Hero/Header"
+                  - gridRow: 8
+                    gridCol: 38
+                    heatValue: 22.0
+                    clickCount: 20
+                    estimatedElement: "Main Content"
+                scrollDepthAvg: 68.75
+                sessionCount: 47
+                timestampGenerated: "2026-03-28T12:35:00.000Z"
+        "400":
+          $ref: "#/components/responses/BadRequest"
+        "401":
+          $ref: "#/components/responses/Unauthorized"
+        "404":
+          $ref: "#/components/responses/NotFound"
+        "500":
+          $ref: "#/components/responses/InternalServerError"
+      x-code-samples:
+        - lang: Shell
+          label: "curl — full date range"
+          source: |
+            curl -X GET \
+              "http://localhost:3000/api/heatmap/mystore.myshopify.com/stats\
+            ?dateFrom=2026-03-01T00:00:00Z\
+            &dateTo=2026-03-28T23:59:59Z" \
+              -H "Authorization: Bearer <your_collect_token>"
+        - lang: Shell
+          label: "curl — all time"
+          source: |
+            curl -X GET \
+              "http://localhost:3000/api/heatmap/mystore.myshopify.com/stats" \
+              -H "Authorization: Bearer <your_collect_token>"
+
+# ── Tags ──────────────────────────────────────────────────────────────────────
+
+tags:
+  - name: Heatmap
+    description: |
+      Endpoints for collecting raw heatmap data from the browser pixel and
+      retrieving reconstructed grids and aggregated statistics.

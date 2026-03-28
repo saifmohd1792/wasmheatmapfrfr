@@ -1,0 +1,28 @@
+{
+  "name": "heatmap-tracker-e2e",
+  "version": "1.0.0",
+  "private": true,
+  "scripts": {
+    "test:e2e":          "playwright test",
+    "test:e2e:headed":   "playwright test --headed",
+    "test:e2e:debug":    "playwright test --debug",
+    "perf":              "npx ts-node -P perf/tsconfig.json perf/load_test.ts",
+    "perf:browser":      "npx ts-node -P perf/tsconfig.json perf/browser/pixel_perf.ts",
+    "perf:report":       "npx ts-node -P perf/tsconfig.json perf/reports/generate_report.ts",
+    "perf:k6:collect":   "k6 run perf/k6/collect_load.js",
+    "perf:k6:dashboard": "k6 run perf/k6/dashboard_load.js",
+    "perf:k6:full":      "k6 run perf/k6/full_scenario.js",
+    "perf:stores:create":"npx ts-node -P perf/tsconfig.json perf/k6/create_test_stores.ts",
+    "perf:stores:clean": "npx ts-node -P perf/tsconfig.json perf/k6/create_test_stores.ts --cleanup"
+  },
+  "devDependencies": {
+    "@playwright/test": "^1.44.0",
+    "@types/node": "^20.0.0",
+    "@types/pg": "^8.11.0",
+    "ts-node": "^10.9.0",
+    "typescript": "^5.4.0"
+  },
+  "dependencies": {
+    "pg": "^8.11.0"
+  }
+}

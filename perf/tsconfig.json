@@ -1,0 +1,12 @@
+{
+  "extends": "../tsconfig.json",
+  "compilerOptions": {
+    "outDir": "../dist-perf",
+    "rootDir": "..",
+    "baseUrl": ".."
+  },
+  "include": [
+    "./**/*.ts",
+    "../e2e/support/binary.ts"
+  ]
+}

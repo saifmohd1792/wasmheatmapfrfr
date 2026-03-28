@@ -1,0 +1,789 @@
+# ──────────────────────────────────────────────────────────────────────────────
+# CI/CD — Wasm Heatmap Tracker
+#
+# Triggers:
+#   push (all branches)  → CI jobs
+#   pull_request → main  → CI jobs + PR coverage comment
+#   push → main          → CI jobs + deploy-staging → deploy-production (approval)
+#
+# Job graph:
+#
+#   lint ────────────────────────────────────────────────────────────────────┐
+#   build-wasm ──┬── test-unit ──────┬── coverage ──── pr-coverage-comment  │
+#                └── test-integration┘        │                             │
+#   build-ts ─────────────────────────────────┴── test-e2e ─────────────────┘
+#   test-rust ────────────────────────────────────────────────────────────────
+#                                                                             │
+#   [on push to main only]                                                    │
+#   all above ──► deploy-staging (auto) ──► deploy-production (manual gate) ◄┘
+#
+# Approximate wall-clock times per job (cold cache):
+#   lint              ~3 min
+#   build-wasm        ~8 min   (Cargo + wasm-pack; cached after first run)
+#   build-ts          ~2 min
+#   test-rust         ~2 min
+#   test-unit         ~2 min
+#   test-integration  ~1 min
+#   coverage          ~4 min
+#   test-e2e          ~5 min
+#   deploy-staging    ~3 min   (rsync + service restart + smoke tests)
+#   deploy-production ~3 min   (after manual approval in GitHub UI)
+#
+# Secrets required (GitHub repo Settings → Secrets and variables → Actions):
+#   CODECOV_TOKEN
+#   STAGING_HOST, STAGING_DEPLOY_KEY, STAGING_DEPLOY_PATH
+#   STAGING_DATABASE_URL, STAGING_REDIS_URL
+#   PRODUCTION_HOST, PRODUCTION_DEPLOY_KEY, PRODUCTION_DEPLOY_PATH
+#   PRODUCTION_DATABASE_URL, PRODUCTION_REDIS_URL
+#
+# Environment variables required (Settings → Environments):
+#   staging:    STAGING_URL
+#   production: PRODUCTION_URL
+#
+# Rollback: scripts/rollback.sh (run manually or triggered automatically on
+#           smoke-test failure).  Keeps last 3 releases server-side.
+# ──────────────────────────────────────────────────────────────────────────────
+
+name: CI
+
+on:
+  push:
+    branches: ["**"]
+  pull_request:
+    branches: [main]
+
+# Cancel redundant runs for the same ref so fast-pushers don't waste minutes.
+concurrency:
+  group: ${{ github.workflow }}-${{ github.ref }}
+  cancel-in-progress: true
+
+# ── Shared tool versions ───────────────────────────────────────────────────────
+env:
+  NODE_VERSION:  "18"
+  RUST_VERSION:  "1.70"
+  WASM_PACK_VERSION: "0.12.1"
+  CARGO_TERM_COLOR: always
+  # Speeds up Cargo incremental builds in CI.
+  CARGO_INCREMENTAL: "0"
+
+# ── Permissions (minimal) ─────────────────────────────────────────────────────
+permissions:
+  contents: read
+
+# ═════════════════════════════════════════════════════════════════════════════
+# 1. LINT
+#    Fails the pipeline if any ESLint error, rustfmt diff, or Clippy warning
+#    is found.  Runs in parallel with all build jobs.
+# ═════════════════════════════════════════════════════════════════════════════
+jobs:
+  lint:
+    name: Lint (ESLint + rustfmt + Clippy)
+    runs-on: ubuntu-latest
+    steps:
+      - name: Checkout
+        uses: actions/checkout@v4
+
+      # ── Rust toolchain with formatting + linting components ─────────────────
+      - name: Install Rust ${{ env.RUST_VERSION }}
+        uses: dtolnay/rust-toolchain@stable
+        with:
+          toolchain: ${{ env.RUST_VERSION }}
+          components: rustfmt, clippy
+
+      # ── Node.js ─────────────────────────────────────────────────────────────
+      - name: Set up Node.js ${{ env.NODE_VERSION }}
+        uses: actions/setup-node@v4
+        with:
+          node-version: ${{ env.NODE_VERSION }}
+
+      # Install only the packages that the linters need; no wasm build required.
+      - name: Install server deps
+        working-directory: server
+        run: npm ci
+
+      - name: Install pixel deps
+        working-directory: extensions/heatmap-pixel
+        run: npm ci
+
+      # ── ESLint ──────────────────────────────────────────────────────────────
+      - name: "Lint: ESLint — server"
+        working-directory: server
+        run: npx eslint . --ext .ts --max-warnings 0
+
+      - name: "Lint: ESLint — pixel"
+        working-directory: extensions/heatmap-pixel
+        run: npx eslint . --ext .ts --max-warnings 0
+
+      # ── rustfmt ─────────────────────────────────────────────────────────────
+      # --check exits 1 if any file would be reformatted.
+      - name: "Lint: rustfmt check"
+        working-directory: packages/engine-wasm
+        run: cargo fmt -- --check
+
+      # ── Clippy ──────────────────────────────────────────────────────────────
+      # -D warnings treats every warning as an error.
+      - name: "Lint: Clippy"
+        working-directory: packages/engine-wasm
+        run: cargo clippy --workspace -- -D warnings
+
+  # ═══════════════════════════════════════════════════════════════════════════
+  # 2. BUILD WASM
+  #    cargo build --release → wasm-pack build → upload pkg/ as artifact.
+  #    Downstream jobs that need the .wasm binary download this artifact.
+  # ═══════════════════════════════════════════════════════════════════════════
+  build-wasm:
+    name: Build Wasm (cargo + wasm-pack)
+    runs-on: ubuntu-latest
+    steps:
+      - name: Checkout
+        uses: actions/checkout@v4
+
+      - name: Install Rust ${{ env.RUST_VERSION }}
+        uses: dtolnay/rust-toolchain@stable
+        with:
+          toolchain: ${{ env.RUST_VERSION }}
+
+      # Add the wasm32 target explicitly (wasm-pack requires it).
+      - name: Add wasm32 target
+        run: rustup target add wasm32-unknown-unknown
+
+      # ── Cargo registry cache ─────────────────────────────────────────────────
+      # Cache ~/.cargo/registry + git + the compiled target/ so incremental
+      # builds reuse already-compiled crates between runs.
+      - name: Cache Cargo registry
+        uses: actions/cache@v4
+        with:
+          path: |
+            ~/.cargo/registry
+            ~/.cargo/git
+            packages/engine-wasm/target
+          # Key: OS + Cargo.lock contents.  Invalidates when deps change.
+          key: ${{ runner.os }}-cargo-${{ hashFiles('packages/engine-wasm/Cargo.lock', 'packages/engine-wasm/Cargo.toml') }}
+          restore-keys: |
+            ${{ runner.os }}-cargo-
+
+      # ── Install wasm-pack ────────────────────────────────────────────────────
+      - name: Install wasm-pack ${{ env.WASM_PACK_VERSION }}
+        run: |
+          curl https://rustwasm.github.io/wasm-pack/installer/init.sh -sSf | sh
+          wasm-pack --version
+
+      # ── Build ────────────────────────────────────────────────────────────────
+      # cargo build --release first to surface compile errors with cleaner output.
+      - name: cargo build --release
+        working-directory: packages/engine-wasm
+        run: |
+          START=$(date +%s)
+          cargo build --release --target wasm32-unknown-unknown
+          END=$(date +%s)
+          echo "::notice ::cargo build --release completed in $((END-START))s"
+
+      # wasm-pack build generates pkg/{engine_wasm_bg.wasm, engine_wasm.js, *.d.ts}
+      - name: wasm-pack build
+        working-directory: packages/engine-wasm
+        run: |
+          START=$(date +%s)
+          wasm-pack build --target bundler --out-dir pkg
+          END=$(date +%s)
+          echo "::notice ::wasm-pack build completed in $((END-START))s"
+
+      # Report artifact sizes as annotations for tracking binary bloat over time.
+      - name: Report Wasm binary size
+        run: |
+          SIZE=$(stat -c%s packages/engine-wasm/pkg/engine_wasm_bg.wasm 2>/dev/null || echo 0)
+          echo "::notice title=Wasm binary size::engine_wasm_bg.wasm — ${SIZE} bytes"
+
+      # Upload the entire pkg/ directory.  Retained for 30 days.
+      - name: Upload Wasm artifacts
+        uses: actions/upload-artifact@v4
+        with:
+          name: wasm-pkg
+          path: packages/engine-wasm/pkg/
+          retention-days: 30
+          if-no-files-found: error
+
+  # ═══════════════════════════════════════════════════════════════════════════
+  # 3. BUILD TYPESCRIPT
+  #    tsc for server + pixel.  Uploads server/dist/ so the CD workflow can
+  #    deploy without re-building.
+  # ═══════════════════════════════════════════════════════════════════════════
+  build-ts:
+    name: Build TypeScript (server + pixel)
+    runs-on: ubuntu-latest
+    steps:
+      - name: Checkout
+        uses: actions/checkout@v4
+
+      - name: Set up Node.js ${{ env.NODE_VERSION }}
+        uses: actions/setup-node@v4
+        with:
+          node-version: ${{ env.NODE_VERSION }}
+
+      - name: Install server deps
+        working-directory: server
+        run: npm ci
+
+      - name: Build server
+        working-directory: server
+        run: |
+          START=$(date +%s)
+          npm run build
+          END=$(date +%s)
+          echo "::notice ::server tsc build completed in $((END-START))s"
+
+      - name: Install pixel deps
+        working-directory: extensions/heatmap-pixel
+        run: npm ci
+
+      - name: Build pixel
+        working-directory: extensions/heatmap-pixel
+        run: |
+          START=$(date +%s)
+          npm run build
+          END=$(date +%s)
+          echo "::notice ::pixel tsc build completed in $((END-START))s"
+
+      # Upload compiled server JS so CD can deploy without re-building.
+      - name: Upload server dist
+        uses: actions/upload-artifact@v4
+        with:
+          name: server-dist
+          path: server/dist/
+          retention-days: 30
+          if-no-files-found: error
+
+  # ═══════════════════════════════════════════════════════════════════════════
+  # 4. RUST UNIT TESTS
+  #    cargo test — pure functions, no external services.
+  # ═══════════════════════════════════════════════════════════════════════════
+  test-rust:
+    name: Rust Unit Tests (cargo test)
+    runs-on: ubuntu-latest
+    steps:
+      - name: Checkout
+        uses: actions/checkout@v4
+
+      - name: Install Rust ${{ env.RUST_VERSION }}
+        uses: dtolnay/rust-toolchain@stable
+        with:
+          toolchain: ${{ env.RUST_VERSION }}
+
+      - name: Cache Cargo registry
+        uses: actions/cache@v4
+        with:
+          path: |
+            ~/.cargo/registry
+            ~/.cargo/git
+            packages/engine-wasm/target
+          key: ${{ runner.os }}-cargo-${{ hashFiles('packages/engine-wasm/Cargo.lock', 'packages/engine-wasm/Cargo.toml') }}
+          restore-keys: |
+            ${{ runner.os }}-cargo-
+
+      # --test-threads=1 avoids interleaved output and race conditions in tests
+      # that share global state.  Matches the documented workaround in CONTRIBUTING.md.
+      - name: cargo test
+        working-directory: packages/engine-wasm
+        run: |
+          START=$(date +%s)
+          cargo test -- --test-threads=1
+          END=$(date +%s)
+          echo "::notice ::cargo test completed in $((END-START))s"
+
+  # ═══════════════════════════════════════════════════════════════════════════
+  # 5. NODE.JS UNIT TESTS
+  #    Jest for server + pixel (unit suites only, src/__tests__/).
+  #    Needs the Wasm pkg/ so the pixel's moduleNameMapper can resolve the mock.
+  # ═══════════════════════════════════════════════════════════════════════════
+  test-unit:
+    name: Node.js Unit Tests (Jest)
+    runs-on: ubuntu-latest
+    needs: build-wasm
+    steps:
+      - name: Checkout
+        uses: actions/checkout@v4
+
+      - name: Set up Node.js ${{ env.NODE_VERSION }}
+        uses: actions/setup-node@v4
+        with:
+          node-version: ${{ env.NODE_VERSION }}
+
+      # The pixel jest.config.js maps `packages/engine-wasm/pkg` → mock file.
+      # The directory must exist even though the mock is used.
+      - name: Download Wasm pkg
+        uses: actions/download-artifact@v4
+        with:
+          name: wasm-pkg
+          path: packages/engine-wasm/pkg/
+
+      - name: Install server deps
+        working-directory: server
+        run: npm ci
+
+      - name: Install pixel deps
+        working-directory: extensions/heatmap-pixel
+        run: npm ci
+
+      - name: Install web deps
+        working-directory: web
+        run: npm ci
+
+      # Server unit tests (DB + Redis mocked via jest moduleNameMapper).
+      - name: "Test: server unit tests"
+        working-directory: server
+        run: |
+          START=$(date +%s)
+          npm test -- --forceExit
+          END=$(date +%s)
+          echo "::notice ::server unit tests completed in $((END-START))s"
+
+      # Pixel unit tests — jsdom environment, Wasm mock.
+      - name: "Test: pixel unit tests (src/__tests__/)"
+        working-directory: extensions/heatmap-pixel
+        run: |
+          START=$(date +%s)
+          npm test -- --testPathPattern="src/__tests__" --forceExit
+          END=$(date +%s)
+          echo "::notice ::pixel unit tests completed in $((END-START))s"
+
+      # Web unit tests.
+      - name: "Test: web unit tests"
+        working-directory: web
+        run: |
+          START=$(date +%s)
+          npm test -- --forceExit
+          END=$(date +%s)
+          echo "::notice ::web unit tests completed in $((END-START))s"
+
+  # ═══════════════════════════════════════════════════════════════════════════
+  # 6. PIXEL ↔ WASM INTEGRATION TESTS
+  #    Runs __tests__/integration.test.ts — exercises the full pixel lifecycle
+  #    (setupPixel → Wasm init → events → transmitData) with the Wasm mock.
+  #    Separated from unit tests so failures are attributed to the integration
+  #    boundary, not isolated logic.
+  # ═══════════════════════════════════════════════════════════════════════════
+  test-integration:
+    name: Integration Tests (Pixel ↔ Wasm)
+    runs-on: ubuntu-latest
+    needs: build-wasm
+    steps:
+      - name: Checkout
+        uses: actions/checkout@v4
+
+      - name: Set up Node.js ${{ env.NODE_VERSION }}
+        uses: actions/setup-node@v4
+        with:
+          node-version: ${{ env.NODE_VERSION }}
+
+      - name: Download Wasm pkg
+        uses: actions/download-artifact@v4
+        with:
+          name: wasm-pkg
+          path: packages/engine-wasm/pkg/
+
+      - name: Install pixel deps
+        working-directory: extensions/heatmap-pixel
+        run: npm ci
+
+      - name: "Test: pixel integration tests (__tests__/)"
+        working-directory: extensions/heatmap-pixel
+        run: |
+          START=$(date +%s)
+          npx jest __tests__/ --testTimeout=30000 --forceExit --verbose
+          END=$(date +%s)
+          echo "::notice ::pixel integration tests completed in $((END-START))s"
+
+  # ═══════════════════════════════════════════════════════════════════════════
+  # 7. COVERAGE
+  #    Generates lcov reports for server + pixel, then uploads to Codecov.
+  #    Runs after unit + integration to collect the combined picture.
+  #
+  #    Actual Jest thresholds (enforced by jest.config.js):
+  #      server:  lines 85%, branches 80%
+  #      pixel:   lines 90%, functions 90%, branches 80%
+  #    PR requirement: ≥ 95% on changed files (enforced via Codecov patch check).
+  # ═══════════════════════════════════════════════════════════════════════════
+  coverage:
+    name: Coverage (Codecov)
+    runs-on: ubuntu-latest
+    needs: [test-unit, test-integration, test-rust]
+    steps:
+      - name: Checkout
+        uses: actions/checkout@v4
+
+      - name: Set up Node.js ${{ env.NODE_VERSION }}
+        uses: actions/setup-node@v4
+        with:
+          node-version: ${{ env.NODE_VERSION }}
+
+      - name: Download Wasm pkg
+        uses: actions/download-artifact@v4
+        with:
+          name: wasm-pkg
+          path: packages/engine-wasm/pkg/
+
+      - name: Install server deps
+        working-directory: server
+        run: npm ci
+
+      - name: Install pixel deps
+        working-directory: extensions/heatmap-pixel
+        run: npm ci
+
+      # --coverageReporters=lcov,text ensures both machine-readable (Codecov)
+      # and human-readable (CI log) output are produced.
+      - name: "Coverage: server"
+        working-directory: server
+        run: npm run test:coverage -- --coverageReporters=lcov,text --forceExit
+
+      - name: "Coverage: pixel (unit + integration)"
+        working-directory: extensions/heatmap-pixel
+        run: npm run test:coverage -- --coverageReporters=lcov,text --forceExit
+
+      # Collect all lcov files under a single directory for Codecov.
+      - name: Collect lcov reports
+        run: |
+          mkdir -p coverage
+          cp server/coverage/lcov.info              coverage/server.lcov
+          cp extensions/heatmap-pixel/coverage/lcov.info  coverage/pixel.lcov
+          echo "Coverage files:"
+          ls -lh coverage/
+
+      - name: Upload coverage to Codecov
+        uses: codecov/codecov-action@v4
+        with:
+          token: ${{ secrets.CODECOV_TOKEN }}
+          files: ./coverage/server.lcov,./coverage/pixel.lcov
+          flags: server,pixel
+          # Fail CI if the upload itself errors (network issue, bad token).
+          fail_ci_if_error: true
+          verbose: true
+
+  # ═══════════════════════════════════════════════════════════════════════════
+  # 8. E2E TESTS
+  #    Full Playwright suite against a real PostgreSQL + Redis.
+  #    Services spin up as Docker containers in the job.
+  #    The server is started by playwright.config.ts webServer (cd server && npm run dev).
+  # ═══════════════════════════════════════════════════════════════════════════
+  test-e2e:
+    name: E2E Tests (Playwright + Postgres + Redis)
+    runs-on: ubuntu-latest
+    needs: [build-wasm, build-ts]
+
+    services:
+      postgres:
+        image: postgres:14-alpine
+        env:
+          POSTGRES_DB:       heatmap_db
+          POSTGRES_USER:     postgres
+          POSTGRES_PASSWORD: postgres
+        ports:
+          - 5432:5432
+        options: >-
+          --health-cmd "pg_isready -U postgres"
+          --health-interval 10s
+          --health-timeout 5s
+          --health-retries 5
+
+      redis:
+        image: redis:6-alpine
+        ports:
+          - 6379:6379
+        options: >-
+          --health-cmd "redis-cli ping"
+          --health-interval 10s
+          --health-timeout 5s
+          --health-retries 3
+
+    env:
+      DATABASE_URL: postgresql://postgres:postgres@localhost:5432/heatmap_db
+      REDIS_URL:    redis://localhost:6379
+      PORT:         3000
+      NODE_ENV:     test
+
+    steps:
+      - name: Checkout
+        uses: actions/checkout@v4
+
+      - name: Set up Node.js ${{ env.NODE_VERSION }}
+        uses: actions/setup-node@v4
+        with:
+          node-version: ${{ env.NODE_VERSION }}
+
+      - name: Download Wasm pkg
+        uses: actions/download-artifact@v4
+        with:
+          name: wasm-pkg
+          path: packages/engine-wasm/pkg/
+
+      # ── Install deps ─────────────────────────────────────────────────────────
+      - name: Install root deps
+        run: npm ci
+
+      - name: Install server deps
+        working-directory: server
+        run: npm ci
+
+      # ── Database migration ───────────────────────────────────────────────────
+      - name: Run DB migration
+        working-directory: server
+        run: npm run db:migrate
+        # DATABASE_URL is inherited from the job env block above.
+
+      # ── Playwright ───────────────────────────────────────────────────────────
+      # Install only chromium (matches playwright.config.ts projects array).
+      - name: Install Playwright browsers
+        run: npx playwright install --with-deps chromium
+
+      - name: E2E tests
+        run: |
+          START=$(date +%s)
+          npm run test:e2e
+          END=$(date +%s)
+          echo "::notice ::E2E suite completed in $((END-START))s"
+        env:
+          CI: "true"
+
+      # ── Artifacts on failure ─────────────────────────────────────────────────
+      # Playwright captures screenshots + traces on failure.
+      # Upload them so engineers can inspect the failure without re-running.
+      - name: Upload Playwright report (on failure)
+        if: failure()
+        uses: actions/upload-artifact@v4
+        with:
+          name: playwright-report-${{ github.run_id }}
+          path: playwright-report/
+          retention-days: 30
+
+      - name: Upload E2E screenshots (on failure)
+        if: failure()
+        uses: actions/upload-artifact@v4
+        with:
+          name: playwright-screenshots-${{ github.run_id }}
+          path: test-results/
+          retention-days: 30
+
+  # ═══════════════════════════════════════════════════════════════════════════
+  # 9. PR COVERAGE COMMENT
+  #    Posts a diff comment on the PR showing coverage change.
+  #    Only runs on pull_request events; skipped on direct pushes.
+  #    Needs write permission to pull-requests.
+  # ═══════════════════════════════════════════════════════════════════════════
+  pr-coverage-comment:
+    name: PR Coverage Comment
+    runs-on: ubuntu-latest
+    if: github.event_name == 'pull_request'
+    needs: coverage
+    permissions:
+      pull-requests: write
+      contents:      read
+    steps:
+      - name: Checkout
+        uses: actions/checkout@v4
+
+      - name: Post Codecov PR comment
+        uses: codecov/codecov-action@v4
+        with:
+          token: ${{ secrets.CODECOV_TOKEN }}
+          override_commit: ${{ github.event.pull_request.head.sha }}
+          verbose: true
+
+  # ═══════════════════════════════════════════════════════════════════════════
+  # 10. STAGING DEPLOY (CD — auto on merge to main)
+  #
+  #     Triggered only on push to main (not on PRs, not on other branches).
+  #     All CI gates must be green before this job starts.
+  #
+  #     Strategy:
+  #       1. Download the pre-built server-dist + wasm-pkg artifacts.
+  #       2. Package them into a versioned release bundle.
+  #       3. Push to staging via the deploy script.
+  #       4. Run smoke tests against the staging URL.
+  #       5. On failure: auto-rollback to the previous version.
+  #
+  #     Versioning: each release is tagged <git-sha> so rollback can reference
+  #     any of the last 3 deployments stored server-side.
+  # ═══════════════════════════════════════════════════════════════════════════
+  deploy-staging:
+    name: Deploy → Staging
+    runs-on: ubuntu-latest
+    if: github.ref == 'refs/heads/main' && github.event_name == 'push'
+    needs: [lint, build-wasm, build-ts, test-rust, test-unit, test-integration, coverage, test-e2e]
+    # "staging" environment must be configured in repo Settings → Environments.
+    # Set STAGING_URL as an environment variable there.
+    environment:
+      name: staging
+      url: ${{ vars.STAGING_URL }}
+    permissions:
+      contents: read
+      id-token: write    # required for OIDC-based cloud auth (e.g. AWS, GCP)
+
+    steps:
+      - name: Checkout
+        uses: actions/checkout@v4
+
+      - name: Set up Node.js ${{ env.NODE_VERSION }}
+        uses: actions/setup-node@v4
+        with:
+          node-version: ${{ env.NODE_VERSION }}
+
+      # ── Download pre-built artifacts ─────────────────────────────────────────
+      - name: Download server dist
+        uses: actions/download-artifact@v4
+        with:
+          name: server-dist
+          path: server/dist/
+
+      - name: Download Wasm pkg
+        uses: actions/download-artifact@v4
+        with:
+          name: wasm-pkg
+          path: packages/engine-wasm/pkg/
+
+      # ── Deploy to staging ────────────────────────────────────────────────────
+      # Secrets injected here; none are echoed to the log (set +x is enforced
+      # inside the deploy script itself).
+      - name: Deploy to staging
+        id: deploy
+        run: bash scripts/deploy-staging.sh
+        env:
+          DEPLOY_VERSION:      ${{ github.sha }}
+          STAGING_HOST:        ${{ secrets.STAGING_HOST }}
+          STAGING_DEPLOY_KEY:  ${{ secrets.STAGING_DEPLOY_KEY }}
+          STAGING_DEPLOY_PATH: ${{ secrets.STAGING_DEPLOY_PATH }}
+          DATABASE_URL:        ${{ secrets.STAGING_DATABASE_URL }}
+          REDIS_URL:           ${{ secrets.STAGING_REDIS_URL }}
+
+      # ── Smoke tests ──────────────────────────────────────────────────────────
+      - name: Smoke tests against staging
+        id: smoke
+        run: bash scripts/smoke-test.sh
+        env:
+          TARGET_URL: ${{ vars.STAGING_URL }}
+
+      # ── Auto-rollback on failure ─────────────────────────────────────────────
+      - name: Rollback staging (on smoke-test failure)
+        if: failure() && steps.deploy.outcome == 'success'
+        run: bash scripts/rollback.sh
+        env:
+          DEPLOY_VERSION:      ${{ github.sha }}
+          STAGING_HOST:        ${{ secrets.STAGING_HOST }}
+          STAGING_DEPLOY_KEY:  ${{ secrets.STAGING_DEPLOY_KEY }}
+          STAGING_DEPLOY_PATH: ${{ secrets.STAGING_DEPLOY_PATH }}
+          TARGET_ENV:          staging
+
+      # ── Build-time annotation ────────────────────────────────────────────────
+      - name: Annotate staging deploy
+        if: success()
+        run: |
+          echo "::notice title=Staging deploy::Version ${{ github.sha }} deployed to ${{ vars.STAGING_URL }}"
+
+  # ═══════════════════════════════════════════════════════════════════════════
+  # 11. PRODUCTION DEPLOY (CD — manual approval required)
+  #
+  #     Triggered only after staging deploy succeeds AND a human approves the
+  #     "production" environment in the GitHub UI.
+  #
+  #     To configure manual approval:
+  #       Repo Settings → Environments → production
+  #         ✓ Required reviewers: (add your release team)
+  #         ✓ Prevent self-review
+  #
+  #     Rollback: the deploy script preserves the previous 3 release dirs on
+  #     the server.  Run scripts/rollback.sh TARGET_ENV=production manually
+  #     if the automated post-deploy health check fails.
+  # ═══════════════════════════════════════════════════════════════════════════
+  deploy-production:
+    name: Deploy → Production (manual approval)
+    runs-on: ubuntu-latest
+    if: github.ref == 'refs/heads/main' && github.event_name == 'push'
+    needs: deploy-staging
+    # "production" environment gate — pauses here until a reviewer approves.
+    environment:
+      name: production
+      url: ${{ vars.PRODUCTION_URL }}
+    permissions:
+      contents: read
+      id-token: write
+
+    steps:
+      - name: Checkout
+        uses: actions/checkout@v4
+
+      - name: Set up Node.js ${{ env.NODE_VERSION }}
+        uses: actions/setup-node@v4
+        with:
+          node-version: ${{ env.NODE_VERSION }}
+
+      # ── Download the same artifacts deployed to staging ──────────────────────
+      - name: Download server dist
+        uses: actions/download-artifact@v4
+        with:
+          name: server-dist
+          path: server/dist/
+
+      - name: Download Wasm pkg
+        uses: actions/download-artifact@v4
+        with:
+          name: wasm-pkg
+          path: packages/engine-wasm/pkg/
+
+      # ── Build production artifacts ───────────────────────────────────────────
+      - name: Install server deps
+        working-directory: server
+        run: npm ci --omit=dev
+
+      - name: Package release bundle
+        run: |
+          VERSION=${{ github.sha }}
+          mkdir -p release-bundle
+          cp -r server/dist        release-bundle/dist
+          cp -r packages/engine-wasm/pkg  release-bundle/pkg
+          cp    server/package.json release-bundle/
+          echo "${VERSION}" > release-bundle/VERSION
+          tar -czf "release-${VERSION}.tar.gz" release-bundle/
+          ls -lh "release-${VERSION}.tar.gz"
+          echo "::notice title=Release bundle::release-${VERSION}.tar.gz created"
+
+      # ── Upload production build artifact ────────────────────────────────────
+      - name: Upload production release bundle
+        uses: actions/upload-artifact@v4
+        with:
+          name: release-${{ github.sha }}
+          path: release-${{ github.sha }}.tar.gz
+          retention-days: 30
+          if-no-files-found: error
+
+      # ── Deploy to production ─────────────────────────────────────────────────
+      - name: Deploy to production
+        id: deploy-prod
+        run: bash scripts/deploy-production.sh
+        env:
+          DEPLOY_VERSION:         ${{ github.sha }}
+          PRODUCTION_HOST:        ${{ secrets.PRODUCTION_HOST }}
+          PRODUCTION_DEPLOY_KEY:  ${{ secrets.PRODUCTION_DEPLOY_KEY }}
+          PRODUCTION_DEPLOY_PATH: ${{ secrets.PRODUCTION_DEPLOY_PATH }}
+          DATABASE_URL:           ${{ secrets.PRODUCTION_DATABASE_URL }}
+          REDIS_URL:              ${{ secrets.PRODUCTION_REDIS_URL }}
+
+      # ── Post-deploy health check ─────────────────────────────────────────────
+      - name: Health check — production /healthz
+        id: healthz
+        run: bash scripts/smoke-test.sh
+        env:
+          TARGET_URL: ${{ vars.PRODUCTION_URL }}
+
+      # ── Rollback on health-check failure ────────────────────────────────────
+      - name: Rollback production (on health-check failure)
+        if: failure() && steps.deploy-prod.outcome == 'success'
+        run: bash scripts/rollback.sh
+        env:
+          DEPLOY_VERSION:         ${{ github.sha }}
+          PRODUCTION_HOST:        ${{ secrets.PRODUCTION_HOST }}
+          PRODUCTION_DEPLOY_KEY:  ${{ secrets.PRODUCTION_DEPLOY_KEY }}
+          PRODUCTION_DEPLOY_PATH: ${{ secrets.PRODUCTION_DEPLOY_PATH }}
+          TARGET_ENV:             production
+
+      - name: Annotate production deploy
+        if: success()
+        run: |
+          echo "::notice title=Production deploy::Version ${{ github.sha }} live at ${{ vars.PRODUCTION_URL }}"

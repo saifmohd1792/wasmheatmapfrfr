@@ -1,0 +1,269 @@
+<!DOCTYPE html>
+<!--
+  e2e/fixtures/storefront.html
+
+  Minimal test storefront page used by Playwright E2E tests.
+
+  Exposes window.heatmapApi with these methods so tests can drive the
+  in-browser HeatmapEngine via page.evaluate():
+
+    setup(viewportWidth, viewportHeight)
+      Initialise the engine; resets any prior state.
+      Returns the elapsed setup time in milliseconds.
+
+    recordClick(x, y)
+      Record one click event at pixel coordinates (x, y).
+
+    recordMove(x, y)
+      Record one move event at pixel coordinates (x, y).
+
+    recordProductView()
+      Simulate a Shopify product_view semantic event (recorded as a
+      click at the origin, matching the production pixel behaviour).
+
+    measureEvents(count)
+      Record `count` click events with deterministic positions and
+      return the elapsed time in milliseconds (for perf benchmarks).
+
+    getPayload()
+      Serialise the current grid to RLE binary and return it as a
+      base64 string so Playwright can read it from Node.js and POST
+      it to the real server (avoids CORS from file:// origin).
+
+    getEventCount()
+      Return the total number of recorded events (clicks + moves).
+
+  Binary encoding:
+    Matches get_grid_data() in packages/engine-wasm/src/lib.rs.
+    See e2e/support/binary.ts for the Node.js mirror.
+-->
+<html lang="en">
+<head>
+  <meta charset="UTF-8" />
+  <meta name="viewport" content="width=device-width, initial-scale=1.0" />
+  <title>Heatmap E2E Test Storefront</title>
+  <style>
+    body { font-family: sans-serif; margin: 40px; background: #f8f8f8; }
+    h1   { color: #333; }
+    .product-grid { display: flex; gap: 16px; flex-wrap: wrap; margin-top: 24px; }
+    .product-card {
+      background: white;
+      border: 1px solid #ddd;
+      border-radius: 8px;
+      padding: 16px;
+      width: 180px;
+      cursor: pointer;
+    }
+    .btn {
+      background: #5c6ac4;
+      color: white;
+      border: none;
+      padding: 10px 20px;
+      border-radius: 4px;
+      cursor: pointer;
+      margin-top: 12px;
+      width: 100%;
+    }
+    #status { margin-top: 24px; color: #666; font-size: 13px; }
+  </style>
+</head>
+<body>
+  <h1>Test Storefront</h1>
+  <p>This page is loaded by Playwright E2E tests to exercise the heatmap pixel in a browser context.</p>
+
+  <div class="product-grid">
+    <div class="product-card" id="prod-1">
+      <strong>Product A</strong>
+      <p>$29.99</p>
+      <button class="btn" id="add-cart-1">Add to Cart</button>
+    </div>
+    <div class="product-card" id="prod-2">
+      <strong>Product B</strong>
+      <p>$49.99</p>
+      <button class="btn" id="add-cart-2">Add to Cart</button>
+    </div>
+    <div class="product-card" id="prod-3">
+      <strong>Product C</strong>
+      <p>$14.99</p>
+      <button class="btn" id="add-cart-3">Add to Cart</button>
+    </div>
+  </div>
+
+  <div id="status">Heatmap engine: not initialised</div>
+
+  <script>
+    /* =========================================================
+       HeatmapEngine — mirrors lib.rs get_grid_data() binary format
+       ========================================================= */
+
+    const CELL_PIXELS    = 16;
+    const MAGIC          = 0x48;
+    const FORMAT_VERSION = 0x01;
+    const COMP_RLE       = 0x00;
+
+    class HeatmapEngine {
+      constructor(viewportWidth, viewportHeight) {
+        this.gw = Math.ceil(viewportWidth  / CELL_PIXELS);
+        this.gh = Math.ceil(viewportHeight / CELL_PIXELS);
+        const n = this.gw * this.gh;
+        this.clicks = new Uint32Array(n);
+        this.moves  = new Uint32Array(n);
+      }
+
+      recordClick(x, y) {
+        const cx = Math.floor(x / CELL_PIXELS);
+        const cy = Math.floor(y / CELL_PIXELS);
+        if (cx >= 0 && cx < this.gw && cy >= 0 && cy < this.gh) {
+          this.clicks[cy * this.gw + cx]++;
+        }
+      }
+
+      recordMove(x, y) {
+        const cx = Math.floor(x / CELL_PIXELS);
+        const cy = Math.floor(y / CELL_PIXELS);
+        if (cx >= 0 && cx < this.gw && cy >= 0 && cy < this.gh) {
+          this.moves[cy * this.gw + cx]++;
+        }
+      }
+
+      /**
+       * Serialise to RLE binary and return as base64 string.
+       *
+       * Format:
+       *   Header 8 bytes: [MAGIC, VERSION, COMP_RLE, 0x00, origSize u32 BE]
+       *   Runs  10 bytes: [count u16 BE][click u32 BE][move u32 BE]
+       */
+      getPayloadBase64() {
+        const n = this.gw * this.gh;
+
+        // Build RLE runs.
+        const runs = [];
+        let i = 0;
+        while (i < n) {
+          const c = this.clicks[i];
+          const m = this.moves[i];
+          let len = 1;
+          while (
+            i + len < n &&
+            this.clicks[i + len] === c &&
+            this.moves[i + len] === m &&
+            len < 0xffff
+          ) {
+            len++;
+          }
+          runs.push([len, c, m]);
+          i += len;
+        }
+
+        const origSize = n * 8; // click u32 + move u32 = 8 bytes per cell
+        const buf = new ArrayBuffer(8 + runs.length * 10);
+        const dv  = new DataView(buf);
+        const u8  = new Uint8Array(buf);
+
+        // 8-byte header
+        u8[0] = MAGIC;
+        u8[1] = FORMAT_VERSION;
+        u8[2] = COMP_RLE;
+        u8[3] = 0x00;
+        dv.setUint32(4, origSize, /* littleEndian = */ false);
+
+        // RLE runs
+        let off = 8;
+        for (const [count, click, move] of runs) {
+          dv.setUint16(off,     count, false);
+          dv.setUint32(off + 2, click, false);
+          dv.setUint32(off + 6, move,  false);
+          off += 10;
+        }
+
+        // Encode ArrayBuffer → base64 without relying on Node.js Buffer.
+        let binary = '';
+        for (let j = 0; j < u8.length; j++) {
+          binary += String.fromCharCode(u8[j]);
+        }
+        return btoa(binary);
+      }
+
+      /** Total events recorded (clicks + moves across all cells). */
+      totalEventCount() {
+        let sum = 0;
+        for (let i = 0; i < this.clicks.length; i++) {
+          sum += this.clicks[i] + this.moves[i];
+        }
+        return sum;
+      }
+    }
+
+    /* =========================================================
+       window.heatmapApi — called by Playwright via page.evaluate()
+       ========================================================= */
+
+    let engine = null;
+
+    window.heatmapApi = {
+
+      /**
+       * Initialise the engine with given viewport dimensions.
+       * Resets any previously recorded data.
+       * Returns elapsed milliseconds (for setup < 100 ms benchmark).
+       */
+      setup(viewportWidth, viewportHeight) {
+        const t0 = performance.now();
+        engine = new HeatmapEngine(viewportWidth, viewportHeight);
+        const elapsed = performance.now() - t0;
+        document.getElementById('status').textContent =
+          `Heatmap engine: ready (${viewportWidth}×${viewportHeight}, ` +
+          `grid ${engine.gw}×${engine.gh}, init ${elapsed.toFixed(2)} ms)`;
+        return elapsed;
+      },
+
+      /** Record a single click at pixel (x, y). */
+      recordClick(x, y) {
+        if (engine) engine.recordClick(x, y);
+      },
+
+      /** Record a single move at pixel (x, y). */
+      recordMove(x, y) {
+        if (engine) engine.recordMove(x, y);
+      },
+
+      /**
+       * Simulate a Shopify product_view semantic event.
+       * The production pixel records these as a click at (0, 0).
+       */
+      recordProductView() {
+        if (engine) engine.recordClick(0, 0);
+      },
+
+      /**
+       * Record `count` click events at deterministic positions and return
+       * the elapsed time in milliseconds (for the 100-events < 50 ms benchmark).
+       */
+      measureEvents(count) {
+        if (!engine) throw new Error('engine not initialised');
+        const t0 = performance.now();
+        for (let i = 0; i < count; i++) {
+          engine.recordClick((i * 13) % (engine.gw * CELL_PIXELS - 1),
+                             (i * 19) % (engine.gh * CELL_PIXELS - 1));
+        }
+        return performance.now() - t0;
+      },
+
+      /**
+       * Serialise the grid and return a base64 string.
+       * Playwright reads this with page.evaluate() and POSTs it from Node.js
+       * to avoid cross-origin fetch restrictions from file:// origin.
+       */
+      getPayload() {
+        if (!engine) return null;
+        return engine.getPayloadBase64();
+      },
+
+      /** Total events (clicks + moves) recorded so far. */
+      getEventCount() {
+        return engine ? engine.totalEventCount() : 0;
+      },
+    };
+  </script>
+</body>
+</html>
