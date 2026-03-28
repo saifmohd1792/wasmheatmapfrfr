@@ -8,7 +8,11 @@ node_modules/
 
 # Build outputs
 dist/
-packages/engine-wasm/pkg/
+# Ignore generated wasm-pack output but keep the type stub (index.d.ts)
+packages/engine-wasm/pkg/*.wasm
+packages/engine-wasm/pkg/*.js
+packages/engine-wasm/pkg/package.json
+packages/engine-wasm/pkg/.gitignore
 packages/engine-wasm/target/
 
 # Coverage

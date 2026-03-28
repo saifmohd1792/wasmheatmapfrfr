@@ -25,7 +25,12 @@
       "Bash(powershell.exe -Command \"Set-Location ''C:\\\\Users\\\\saif\\\\Downloads\\\\folderreer\\\\extensions\\\\heatmap-pixel''; ls node_modules/.bin/ | Select-Object -First 10\")",
       "Bash(find /c/Users/saif/Downloads/folderreer -name prisma.schema -o -name *.sql)",
       "Bash(python3 -c \"import json,sys; d=json.load\\(sys.stdin\\); print\\(d.get\\(''''scripts'''', {}\\)\\); print\\(d.get\\(''''dependencies'''', {}\\).keys\\(\\)\\)\")",
-      "Bash(grep -n \"^  [a-z].*:$\\\\|^jobs:\" \"c:\\\\Users\\\\saif\\\\Downloads\\\\folderreer\\\\.github\\\\workflows\\\\ci.yml\")"
+      "Bash(grep -n \"^  [a-z].*:$\\\\|^jobs:\" \"c:\\\\Users\\\\saif\\\\Downloads\\\\folderreer\\\\.github\\\\workflows\\\\ci.yml\")",
+      "Bash(npm install:*)",
+      "Bash(npm show:*)",
+      "Bash(npx tsc:*)",
+      "Bash(npx eslint:*)",
+      "Bash(node -e \"console.log\\(require\\(''./node_modules/eslint/package.json''\\).version\\)\")"
     ]
   }
 }

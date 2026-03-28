@@ -311,9 +311,14 @@ export async function transmitData(): Promise<void> {
   if (!wasmReady) return;
 
   // ── 1. Serialise ─────────────────────────────────────────────────────────
-  let payload: Uint8Array;
+  let payload: Uint8Array<ArrayBuffer>;
   try {
-    payload = get_grid_data();
+    const raw = get_grid_data();
+    // Wasm may return a Uint8Array backed by a SharedArrayBuffer on some runtimes.
+    // Normalise to a plain ArrayBuffer so fetch/Blob accept it without type errors.
+    payload = raw.buffer instanceof ArrayBuffer
+      ? (raw as unknown as Uint8Array<ArrayBuffer>)
+      : new Uint8Array(Array.from(raw)) as Uint8Array<ArrayBuffer>;
   } catch (err) {
     console.error('[heatmap] transmitData: get_grid_data failed', {
       timestamp: Date.now(),
@@ -337,9 +342,9 @@ export async function transmitData(): Promise<void> {
   const sessionId = getOrCreateSessionId();
   const timestamp = Date.now();
   const storeId =
-    (typeof window !== 'undefined' &&
-      (window as unknown as Record<string, unknown>).__heatmapStoreId as string) ??
-    'unknown';
+    (typeof window !== 'undefined'
+      ? (window as unknown as Record<string, unknown>).__heatmapStoreId as string | undefined
+      : undefined) ?? 'unknown';
 
   const params = new URLSearchParams({
     storeId,

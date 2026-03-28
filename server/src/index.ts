@@ -44,6 +44,5 @@ if (require.main === module) {
   });
   // 30-second request timeout (spec requirement).
   server.timeout = 30_000;
-  // eslint-disable-next-line import/no-default-export
   module.exports.default = server;
 }
