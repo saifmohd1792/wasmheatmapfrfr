@@ -4,10 +4,10 @@
  * POST /api/heatmap/collect
  *   Receive a compressed grid binary, validate, persist, and invalidate caches.
  *
- * GET  /api/heatmap/:storeId/stats
+ * GET  /api/heatmap/:siteId/stats
  *   Return rich aggregated statistics (5-minute cache).
  *
- * GET  /api/heatmap/:storeId
+ * GET  /api/heatmap/:siteId
  *   Return raw merged grid + basic stats (60-second cache).
  *
  * Both GET routes require:
@@ -16,14 +16,14 @@
 
 import { Router, Request, Response, NextFunction } from 'express';
 import { validate as isValidUuid, version as uuidVersion } from 'uuid';
-import { validateStoreAuth, validateStoreAuthParam } from '../middleware/auth';
-import { heatmapCollectRateLimit }                   from '../middleware/rateLimit';
+import { validateSiteAuth, validateSiteAuthParam } from '../middleware/auth';
+import { heatmapCollectRateLimit }                 from '../middleware/rateLimit';
 import {
   decompress,
   validateGridDimensions,
   countEvents,
-}                                                    from '../compression';
-import { query }                                     from '../db/index';
+}                                                  from '../compression';
+import { query }                                   from '../db/index';
 import {
   getCachedGrid,
   setCachedGrid,
@@ -33,14 +33,14 @@ import {
   invalidateStatsCache,
   GRID_TTL_SECONDS,
   STATS_TTL_SECONDS,
-}                                                    from '../cache';
+}                                                  from '../cache';
 import {
   CELL_SIZE,
   mergeRawBuffers,
   buildMergedGrid,
   buildEmptyGrid,
-}                                                    from '../grid';
-import { computeFullStats, zeroStats }               from '../stats';
+}                                                  from '../grid';
+import { computeFullStats, zeroStats }             from '../stats';
 
 const router = Router();
 
@@ -51,15 +51,14 @@ const MAX_PAYLOAD_BYTES = 10 * 1024 * 1024;
 
 /**
  * Maximum sessions fetched and merged per request.
- * Guards against unbounded memory use on high-traffic stores.
+ * Guards against unbounded memory use on high-traffic sites.
  */
 const MAX_SESSIONS_TO_MERGE = 1_000;
 
 /**
- * Minimal storeId format: alphanumerics + dots + hyphens + underscores.
- * Shopify store IDs look like "mystore.myshopify.com".
+ * Minimal siteId format: alphanumerics + dots + hyphens + underscores.
  */
-const STORE_ID_RE = /^[a-zA-Z0-9][a-zA-Z0-9._-]{0,253}$/;
+const SITE_ID_RE = /^[a-zA-Z0-9][a-zA-Z0-9._-]{0,253}$/;
 
 // ── Shared grid reconstruction ────────────────────────────────────────────────
 
@@ -72,15 +71,15 @@ interface ReconstructedGrid {
 }
 
 /**
- * Fetch all sessions for a store from the DB (matching the most recent
+ * Fetch all sessions for a site from the DB (matching the most recent
  * session's grid dimensions), decompress each one, and merge them into a
  * single LE u32 buffer.
  *
- * Returns `null` when the store has zero sessions.
+ * Returns `null` when the site has zero sessions.
  * Throws on unrecoverable DB or merge errors so callers can return 500.
  * Logs a warning and skips individual sessions that fail to decompress.
  */
-async function reconstructGrid(storeId: string): Promise<ReconstructedGrid | null> {
+async function reconstructGrid(siteId: string): Promise<ReconstructedGrid | null> {
   const result = await query<{
     grid_data:   Buffer;
     grid_width:  number;
@@ -93,17 +92,17 @@ async function reconstructGrid(storeId: string): Promise<ReconstructedGrid | nul
        s.grid_height,
        s.received_at
      FROM heatmap_sessions s
-     WHERE s.store_id = $1
+     WHERE s.site_id = $1
        AND (s.grid_width, s.grid_height) = (
          SELECT grid_width, grid_height
            FROM heatmap_sessions
-          WHERE store_id = $1
+          WHERE site_id = $1
           ORDER BY received_at DESC
           LIMIT 1
        )
      ORDER BY s.received_at DESC
      LIMIT $2`,
-    [storeId, MAX_SESSIONS_TO_MERGE]
+    [siteId, MAX_SESSIONS_TO_MERGE]
   );
 
   if (result.rows.length === 0) return null;
@@ -117,7 +116,7 @@ async function reconstructGrid(storeId: string): Promise<ReconstructedGrid | nul
       rawBuffers.push(decompress(row.grid_data));
     } catch (err) {
       console.warn(
-        `[heatmap] skipping corrupt session blob for store ${storeId}:`,
+        `[heatmap] skipping corrupt session blob for site ${siteId}:`,
         (err as Error).message
       );
     }
@@ -131,16 +130,16 @@ async function reconstructGrid(storeId: string): Promise<ReconstructedGrid | nul
   return { leBuf, gridWidth, gridHeight, sessionCount: rawBuffers.length, lastUpdated };
 }
 
-/** Inline storeId format check used by both GET routes. */
-function validateStoreIdParam(
+/** Inline siteId format check used by both GET routes. */
+function validateSiteIdParam(
   req:  Request,
   res:  Response,
   next: NextFunction
 ): void {
-  const { storeId } = req.params;
-  if (!storeId || !STORE_ID_RE.test(storeId)) {
+  const { siteId } = req.params;
+  if (!siteId || !SITE_ID_RE.test(siteId)) {
     res.status(400).json({
-      error: 'Invalid storeId format: must be 1-255 characters (alphanumeric, dots, hyphens, underscores)',
+      error: 'Invalid siteId format: must be 1-255 characters (alphanumeric, dots, hyphens, underscores)',
     });
     return;
   }
@@ -154,7 +153,7 @@ function validateStoreIdParam(
 router.post(
   '/collect',
   heatmapCollectRateLimit,
-  validateStoreAuth,
+  validateSiteAuth,
   async (req: Request, res: Response): Promise<void> => {
 
     // -- 1. Validate query parameters -----------------------------------------
@@ -224,7 +223,7 @@ router.post(
     try {
       await query(
         `INSERT INTO heatmap_sessions (
-           store_id, session_id, grid_data,
+           site_id, session_id, grid_data,
            grid_width, grid_height, viewport_width, viewport_height,
            event_count, received_at, ip_address, user_agent
          ) VALUES (
@@ -233,7 +232,7 @@ router.post(
            $10::inet, $11
          )`,
         [
-          req.storeId, sessionId, body,
+          req.siteId, sessionId, body,
           gridWidth, gridHeight, vpWidth, vpHeight,
           eventCount.toString(), ts,
           req.ip ?? null, req.headers['user-agent'] ?? null,
@@ -247,8 +246,8 @@ router.post(
 
     // -- 7. Invalidate both caches so next GET/stats reflect this session -----
     await Promise.all([
-      invalidateGridCache(req.storeId!),
-      invalidateStatsCache(req.storeId!),
+      invalidateGridCache(req.siteId!),
+      invalidateStatsCache(req.siteId!),
     ]);
 
     res.status(200).json({ ok: true });
@@ -256,15 +255,15 @@ router.post(
 );
 
 // ============================================================================
-// GET /:storeId/stats
+// GET /:siteId/stats
 // ============================================================================
 //
-// NOTE: This route is defined BEFORE GET /:storeId so Express evaluates the
+// NOTE: This route is defined BEFORE GET /:siteId so Express evaluates the
 // more specific two-segment path first.  In practice Express distinguishes
 // them by path structure regardless of order, but explicit ordering is clearer.
 
 /**
- * GET /api/heatmap/:storeId/stats
+ * GET /api/heatmap/:siteId/stats
  *
  * Response (200):
  * {
@@ -280,21 +279,21 @@ router.post(
  *   timestampGenerated : string       // ISO 8601 generation time
  * }
  *
- * 200 with zero-value body  — store exists but has no sessions
- * 400                       — invalid storeId format
+ * 200 with zero-value body  — site exists but has no sessions
+ * 400                       — invalid siteId format
  * 401                       — missing / invalid credentials
- * 404                       — no data for store (empty stats body included)
+ * 404                       — no data for site (empty stats body included)
  * 500                       — server / DB error
  */
 router.get(
-  '/:storeId/stats',
-  validateStoreIdParam,
-  validateStoreAuthParam,
+  '/:siteId/stats',
+  validateSiteIdParam,
+  validateSiteAuthParam,
   async (req: Request, res: Response): Promise<void> => {
-    const { storeId } = req.params;
+    const { siteId } = req.params;
 
     // -- 1. Stats cache lookup -------------------------------------------------
-    const cached = await getCachedStats(storeId);
+    const cached = await getCachedStats(siteId);
     if (cached !== null) {
       res.setHeader('X-Cache', 'HIT');
       res.setHeader('Cache-Control', `public, max-age=${STATS_TTL_SECONDS}`);
@@ -305,7 +304,7 @@ router.get(
     // -- 2. Reconstruct grid from DB ------------------------------------------
     let grid: ReconstructedGrid | null;
     try {
-      grid = await reconstructGrid(storeId);
+      grid = await reconstructGrid(siteId);
     } catch (err) {
       console.error('[heatmap/stats] reconstruction error:', (err as Error).message);
       res.status(500).json({ error: 'Failed to reconstruct heatmap data' });
@@ -328,7 +327,7 @@ router.get(
     );
 
     // -- 5. Cache for 5 min then return ---------------------------------------
-    await setCachedStats(storeId, JSON.stringify(stats));
+    await setCachedStats(siteId, JSON.stringify(stats));
 
     res.setHeader('X-Cache', 'MISS');
     res.setHeader('Cache-Control', `public, max-age=${STATS_TTL_SECONDS}`);
@@ -337,11 +336,11 @@ router.get(
 );
 
 // ============================================================================
-// GET /:storeId
+// GET /:siteId
 // ============================================================================
 
 /**
- * GET /api/heatmap/:storeId
+ * GET /api/heatmap/:siteId
  *
  * Response (200):
  * {
@@ -356,14 +355,14 @@ router.get(
  * }
  */
 router.get(
-  '/:storeId',
-  validateStoreIdParam,
-  validateStoreAuthParam,
+  '/:siteId',
+  validateSiteIdParam,
+  validateSiteAuthParam,
   async (req: Request, res: Response): Promise<void> => {
-    const { storeId } = req.params;
+    const { siteId } = req.params;
 
     // -- 1. Grid cache lookup -------------------------------------------------
-    const cached = await getCachedGrid(storeId);
+    const cached = await getCachedGrid(siteId);
     if (cached !== null) {
       res.setHeader('X-Cache', 'HIT');
       res.setHeader('Cache-Control', `public, max-age=${GRID_TTL_SECONDS}`);
@@ -374,7 +373,7 @@ router.get(
     // -- 2. Reconstruct grid from DB ------------------------------------------
     let grid: ReconstructedGrid | null;
     try {
-      grid = await reconstructGrid(storeId);
+      grid = await reconstructGrid(siteId);
     } catch (err) {
       console.error('[heatmap/get] reconstruction error:', (err as Error).message);
       res.status(500).json({ error: 'Failed to reconstruct heatmap data' });
@@ -408,7 +407,7 @@ router.get(
       stats:        merged.stats,
     };
 
-    await setCachedGrid(storeId, JSON.stringify(responseBody));
+    await setCachedGrid(siteId, JSON.stringify(responseBody));
 
     res.setHeader('X-Cache', 'MISS');
     res.setHeader('Cache-Control', `public, max-age=${GRID_TTL_SECONDS}`);

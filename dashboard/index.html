@@ -1,0 +1,206 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+  <meta charset="UTF-8" />
+  <meta name="viewport" content="width=device-width, initial-scale=1.0" />
+  <title>Heatmap Dashboard</title>
+  <link rel="stylesheet" href="dashboard.css" />
+</head>
+<body>
+  <!-- ── Header ─────────────────────────────────────────────────── -->
+  <header class="header">
+    <div class="header-inner">
+      <span class="logo">&#x1F525; Heatmap</span>
+      <nav class="nav">
+        <a href="#overview"  class="nav-link">Overview</a>
+        <a href="#heatmap"   class="nav-link">Heatmap</a>
+        <a href="#embed"     class="nav-link">Embed</a>
+        <a href="#settings"  class="nav-link">Settings</a>
+      </nav>
+    </div>
+  </header>
+
+  <main class="main">
+
+    <!-- ── Setup banner (shown until site ID is configured) ──────── -->
+    <div id="setup-banner" class="banner banner--warn" hidden>
+      <strong>Setup required:</strong> Enter your Site ID and Token below to load data.
+    </div>
+
+    <!-- ── Overview panel ────────────────────────────────────────── -->
+    <section id="overview" class="panel">
+      <div class="panel-header">
+        <h2 class="panel-title">Overview</h2>
+        <div class="panel-actions">
+          <span id="last-updated" class="text-muted"></span>
+          <button id="btn-refresh" class="btn btn--secondary">Refresh</button>
+        </div>
+      </div>
+
+      <div id="stats-loading" class="loading-row" hidden>
+        <div class="spinner"></div> Loading stats…
+      </div>
+      <div id="stats-error" class="error-msg" hidden></div>
+
+      <div class="stats-grid" id="stats-grid">
+        <div class="stat-card">
+          <span class="stat-label">Total Clicks</span>
+          <span class="stat-value" id="stat-clicks">—</span>
+        </div>
+        <div class="stat-card">
+          <span class="stat-label">Total Moves</span>
+          <span class="stat-value" id="stat-moves">—</span>
+        </div>
+        <div class="stat-card">
+          <span class="stat-label">Sessions</span>
+          <span class="stat-value" id="stat-sessions">—</span>
+        </div>
+        <div class="stat-card">
+          <span class="stat-label">Avg Heat</span>
+          <span class="stat-value" id="stat-avg-heat">—</span>
+        </div>
+        <div class="stat-card">
+          <span class="stat-label">Max Heat</span>
+          <span class="stat-value" id="stat-max-heat">—</span>
+        </div>
+        <div class="stat-card">
+          <span class="stat-label">Scroll Depth</span>
+          <span class="stat-value" id="stat-scroll">—</span>
+        </div>
+      </div>
+
+      <!-- Top regions table -->
+      <div id="top-regions-wrap" style="margin-top:1.5rem;" hidden>
+        <h3 class="section-subtitle">Top Regions</h3>
+        <div class="table-wrap">
+          <table class="data-table" id="top-regions-table">
+            <thead>
+              <tr>
+                <th>Row</th><th>Col</th><th>Heat</th>
+                <th>Clicks</th><th>Element</th>
+              </tr>
+            </thead>
+            <tbody id="top-regions-body"></tbody>
+          </table>
+        </div>
+      </div>
+    </section>
+
+    <!-- ── Heatmap panel ──────────────────────────────────────────── -->
+    <section id="heatmap" class="panel">
+      <div class="panel-header">
+        <h2 class="panel-title">Heatmap Overlay</h2>
+        <div class="panel-actions">
+          <label class="ctrl-label">
+            Opacity
+            <input type="range" id="opacity-slider" min="10" max="220"
+                   value="102" class="slider" />
+          </label>
+          <button id="btn-download-png"  class="btn btn--secondary">Download PNG</button>
+          <button id="btn-download-docx" class="btn btn--primary">Download DOCX</button>
+        </div>
+      </div>
+
+      <div id="heatmap-loading" class="loading-row" hidden>
+        <div class="spinner"></div> Loading heatmap…
+      </div>
+      <div id="heatmap-error" class="error-msg" hidden></div>
+
+      <div class="canvas-wrap">
+        <canvas id="heatmap-canvas" width="1280" height="800"></canvas>
+        <div class="canvas-empty-msg" id="canvas-empty">
+          No heatmap data yet. Make sure your tracking snippet is embedded and
+          visitors have interacted with your site.
+        </div>
+      </div>
+
+      <!-- Color legend -->
+      <div class="legend">
+        <span class="legend-label">Cold</span>
+        <div class="legend-bar"></div>
+        <span class="legend-label">Hot</span>
+      </div>
+    </section>
+
+    <!-- ── Embed snippet panel ────────────────────────────────────── -->
+    <section id="embed" class="panel">
+      <div class="panel-header">
+        <h2 class="panel-title">Embed Script</h2>
+      </div>
+      <p class="text-muted">
+        Paste this snippet into the <code>&lt;head&gt;</code> of every page you
+        want to track. Replace the placeholders with your actual values.
+      </p>
+
+      <div class="snippet-controls">
+        <label class="field-label">
+          Site ID
+          <input type="text" id="snippet-site-id" class="field-input"
+                 placeholder="my-site-id" />
+        </label>
+        <label class="field-label">
+          Token
+          <input type="text" id="snippet-token" class="field-input"
+                 placeholder="your-collect-token" />
+        </label>
+        <label class="field-label">
+          Server URL
+          <input type="text" id="snippet-server" class="field-input"
+                 placeholder="http://localhost:3000" />
+        </label>
+      </div>
+
+      <div class="snippet-wrap">
+        <textarea id="snippet-output" class="snippet-textarea" readonly
+                  spellcheck="false" rows="9"></textarea>
+        <button id="btn-copy-snippet" class="btn btn--secondary snippet-copy">
+          Copy
+        </button>
+      </div>
+      <div id="copy-toast" class="toast" hidden>Copied to clipboard!</div>
+    </section>
+
+    <!-- ── Settings panel ────────────────────────────────────────── -->
+    <section id="settings" class="panel">
+      <div class="panel-header">
+        <h2 class="panel-title">Settings</h2>
+      </div>
+
+      <div class="settings-form">
+        <label class="field-label">
+          Site ID
+          <input type="text" id="settings-site-id" class="field-input"
+                 placeholder="my-site-id" />
+        </label>
+        <label class="field-label">
+          Collect Token
+          <input type="password" id="settings-token" class="field-input"
+                 placeholder="••••••••••••••••" />
+        </label>
+        <label class="field-label">
+          Server URL
+          <input type="text" id="settings-server" class="field-input"
+                 value="http://localhost:3000" />
+        </label>
+        <label class="field-label">
+          Auto-refresh interval (seconds)
+          <input type="number" id="settings-interval" class="field-input"
+                 value="60" min="10" max="3600" />
+        </label>
+
+        <div class="settings-actions">
+          <button id="btn-save-settings" class="btn btn--primary">Save &amp; Load</button>
+          <button id="btn-clear-settings" class="btn btn--danger">Clear Saved Data</button>
+        </div>
+      </div>
+    </section>
+
+  </main>
+
+  <footer class="footer">
+    <span>Heatmap Dashboard v0.1.0</span>
+  </footer>
+
+  <script type="module" src="dashboard.js"></script>
+</body>
+</html>

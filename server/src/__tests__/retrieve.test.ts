@@ -346,14 +346,14 @@ describe('GET /api/heatmap/:storeId -- auth', () => {
 // storeId format validation (400)
 // ===========================================================================
 
-describe('GET /api/heatmap/:storeId -- storeId validation', () => {
-  test('returns 400 for a storeId that starts with a dot', async () => {
+describe('GET /api/heatmap/:siteId -- siteId validation', () => {
+  test('returns 400 for a siteId that starts with a dot', async () => {
     const res = await getHeatmap('.invalid');
     expect(res.status).toBe(400);
-    expect(res.body.error).toMatch(/storeId/i);
+    expect(res.body.error).toMatch(/siteId/i);
   });
 
-  test('returns 400 for a storeId that is a single space', async () => {
+  test('returns 400 for a siteId that is a single space', async () => {
     const res = await request(app)
       .get('/api/heatmap/ ')
       .set('Authorization', `Bearer ${COLLECT_TOKEN}`);
@@ -361,7 +361,7 @@ describe('GET /api/heatmap/:storeId -- storeId validation', () => {
     expect([400, 404]).toContain(res.status);
   });
 
-  test('accepts a valid Shopify store domain as storeId', async () => {
+  test('accepts a valid site domain as siteId', async () => {
     mockGetGrid.mockResolvedValueOnce(null);
     mockAuthOk();
     mockDataRows([makeSessionRow()]);

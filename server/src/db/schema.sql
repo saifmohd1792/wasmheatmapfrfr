@@ -2,12 +2,11 @@
 -- Heatmap Tracker — PostgreSQL Schema
 -- ============================================================
 
--- Registered Shopify stores.
--- collect_token is a server-generated secret issued at install
--- time; the pixel includes it as: Authorization: Bearer <token>
-CREATE TABLE IF NOT EXISTS stores (
+-- Registered sites.
+-- collect_token is a server-generated secret issued at registration
+-- time; the tracker includes it as: Authorization: Bearer <token>
+CREATE TABLE IF NOT EXISTS sites (
   id                   VARCHAR(255) PRIMARY KEY,
-  shopify_access_token TEXT         NOT NULL,
   collect_token        VARCHAR(64)  NOT NULL UNIQUE,
   created_at           TIMESTAMPTZ  NOT NULL DEFAULT NOW()
 );
@@ -19,7 +18,7 @@ CREATE TABLE IF NOT EXISTS stores (
 -- reported viewport dimensions; clients cannot forge them.
 CREATE TABLE IF NOT EXISTS heatmap_sessions (
   id               UUID         PRIMARY KEY DEFAULT gen_random_uuid(),
-  store_id         VARCHAR(255) NOT NULL REFERENCES stores(id) ON DELETE CASCADE,
+  site_id          VARCHAR(255) NOT NULL REFERENCES sites(id) ON DELETE CASCADE,
   session_id       UUID         NOT NULL,
   grid_data        BYTEA        NOT NULL,
   grid_width       INTEGER      NOT NULL,
@@ -40,10 +39,10 @@ CREATE TABLE IF NOT EXISTS heatmap_sessions (
     )
 );
 
--- Look up all sessions for a store, most recent first.
-CREATE INDEX IF NOT EXISTS idx_heatmap_sessions_store_received
-  ON heatmap_sessions (store_id, received_at DESC);
+-- Look up all sessions for a site, most recent first.
+CREATE INDEX IF NOT EXISTS idx_heatmap_sessions_site_received
+  ON heatmap_sessions (site_id, received_at DESC);
 
--- Look up a specific browser session across stores.
+-- Look up a specific browser session across sites.
 CREATE INDEX IF NOT EXISTS idx_heatmap_sessions_session_id
   ON heatmap_sessions (session_id);

@@ -554,14 +554,14 @@ describe('GET /api/heatmap/:storeId/stats — auth', () => {
 // storeId format validation (400)
 // ============================================================================
 
-describe('GET /api/heatmap/:storeId/stats — storeId validation', () => {
-  test('returns 400 for storeId starting with a dot', async () => {
+describe('GET /api/heatmap/:siteId/stats — siteId validation', () => {
+  test('returns 400 for siteId starting with a dot', async () => {
     const res = await getStats('.bad-id');
     expect(res.status).toBe(400);
-    expect(res.body.error).toMatch(/storeId/i);
+    expect(res.body.error).toMatch(/siteId/i);
   });
 
-  test('accepts a valid Shopify domain as storeId', async () => {
+  test('accepts a valid site domain as siteId', async () => {
     mockGetStats.mockResolvedValueOnce(null);
     mockQueryFn.mockResolvedValueOnce({ rows: [{ id: 'my-store.myshopify.com' }], rowCount: 1 });
     mockSessions([{ clicks: 1, moves: 0 }], 1, 1);

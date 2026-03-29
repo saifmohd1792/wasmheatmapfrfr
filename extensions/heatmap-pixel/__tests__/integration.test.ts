@@ -406,7 +406,7 @@ describe('Data transmission', () => {
 
     // Install mocks on the global objects that transmitData() uses.
     (global as Record<string, unknown>).fetch = mockFetch;
-    (global.navigator as Record<string, unknown>).sendBeacon = mockSendBeacon;
+    (global.navigator as unknown as Record<string, unknown>).sendBeacon = mockSendBeacon;
 
     // Initialise the pixel (wasmReady = true) so transmitData() actually runs.
     await setupPixel();

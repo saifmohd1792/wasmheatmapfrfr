@@ -1,28 +1,28 @@
 /**
- * auth.ts — Store authorisation middleware
+ * auth.ts — Site authorisation middleware
  *
  * Every request must include:
  *   Authorization: Bearer <collect_token>
  *
- * The collect_token is a server-generated secret issued when a merchant
- * installs the app.  It is stored in the stores table.  The storeId is
+ * The collect_token is a server-generated secret issued when a site is
+ * registered.  It is stored in the sites table.  The siteId is
  * cross-checked against the token so a token cannot be used for a different
- * store.
+ * site.
  *
  * Two variants:
- *   validateStoreAuth      — storeId comes from req.query  (POST /collect)
- *   validateStoreAuthParam — storeId comes from req.params (GET  /:storeId)
+ *   validateSiteAuth      — siteId comes from req.query  (POST /collect)
+ *   validateSiteAuthParam — siteId comes from req.params (GET  /:siteId)
  */
 
 import { Request, Response, NextFunction } from 'express';
 import { query } from '../db/index';
 
-// Augment Express Request so downstream handlers see req.storeId.
+// Augment Express Request so downstream handlers see req.siteId.
 declare global {
   // eslint-disable-next-line @typescript-eslint/no-namespace
   namespace Express {
     interface Request {
-      storeId?: string;
+      siteId?: string;
     }
   }
 }
@@ -53,12 +53,12 @@ function extractBearerToken(
 }
 
 /**
- * Verify (storeId, collectToken) against the stores table.
- * On success: sets req.storeId and calls next().
+ * Verify (siteId, collectToken) against the sites table.
+ * On success: sets req.siteId and calls next().
  * On failure: writes 401 or 500 and returns.
  */
-async function verifyStoreToken(
-  storeId:      string,
+async function verifySiteToken(
+  siteId:       string,
   collectToken: string,
   req:          Request,
   res:          Response,
@@ -66,19 +66,19 @@ async function verifyStoreToken(
 ): Promise<void> {
   try {
     const result = await query<{ id: string }>(
-      `SELECT id FROM stores
+      `SELECT id FROM sites
          WHERE id = $1
            AND collect_token = $2
          LIMIT 1`,
-      [storeId, collectToken]
+      [siteId, collectToken]
     );
 
     if ((result.rowCount ?? 0) === 0) {
-      res.status(401).json({ error: 'Invalid store credentials' });
+      res.status(401).json({ error: 'Invalid site credentials' });
       return;
     }
 
-    req.storeId = storeId;
+    req.siteId = siteId;
     next();
   } catch (err) {
     console.error('[auth] database error:', (err as Error).message);
@@ -89,49 +89,49 @@ async function verifyStoreToken(
 // ── Exported middleware ───────────────────────────────────────────────────────
 
 /**
- * For POST /collect — storeId is a query parameter.
+ * For POST /collect — siteId is a query parameter.
  *
  * Returns:
- *   401 – missing/empty storeId query param
+ *   401 – missing/empty siteId query param
  *   401 – missing/malformed Authorization header
- *   401 – storeId not found or token mismatch
+ *   401 – siteId not found or token mismatch
  *   500 – unexpected database error
  */
-export async function validateStoreAuth(
+export async function validateSiteAuth(
   req:  Request,
   res:  Response,
   next: NextFunction
 ): Promise<void> {
-  const storeId = (req.query.storeId ?? '') as string;
-  if (!storeId.trim()) {
-    res.status(401).json({ error: 'Missing required query parameter: storeId' });
+  const siteId = (req.query.siteId ?? '') as string;
+  if (!siteId.trim()) {
+    res.status(401).json({ error: 'Missing required query parameter: siteId' });
     return;
   }
 
   const token = extractBearerToken(req, res);
   if (!token) return;
 
-  await verifyStoreToken(storeId, token, req, res, next);
+  await verifySiteToken(siteId, token, req, res, next);
 }
 
 /**
- * For GET /:storeId — storeId is a path parameter.
+ * For GET /:siteId — siteId is a path parameter.
  *
  * Returns:
  *   401 – missing/malformed Authorization header
- *   401 – storeId not found or token mismatch
+ *   401 – siteId not found or token mismatch
  *   500 – unexpected database error
- * (storeId format is validated before this middleware is called)
+ * (siteId format is validated before this middleware is called)
  */
-export async function validateStoreAuthParam(
+export async function validateSiteAuthParam(
   req:  Request,
   res:  Response,
   next: NextFunction
 ): Promise<void> {
-  const storeId = req.params.storeId ?? '';
+  const siteId = req.params.siteId ?? '';
 
   const token = extractBearerToken(req, res);
   if (!token) return;
 
-  await verifyStoreToken(storeId, token, req, res, next);
+  await verifySiteToken(siteId, token, req, res, next);
 }

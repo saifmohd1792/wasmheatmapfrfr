@@ -33,7 +33,7 @@ const baseRequest = () =>
     .set('Content-Type', 'application/octet-stream')
     .set('Authorization', `Bearer ${COLLECT_TOKEN}`)
     .query({
-      storeId:        STORE_ID,
+      siteId:         STORE_ID,
       sessionId:      SESSION_ID,
       timestamp:      TIMESTAMP,
       viewportWidth:  VP_WIDTH,
@@ -100,7 +100,7 @@ describe('POST /api/heatmap/collect — happy path', () => {
       .set('Content-Type', 'application/octet-stream')
       .set('Authorization', `Bearer ${COLLECT_TOKEN}`)
       .query({
-        storeId:        STORE_ID,
+        siteId:         STORE_ID,
         sessionId:      SESSION_ID,
         timestamp:      TIMESTAMP,
         viewportWidth:  '16',  // 1 cell wide
@@ -118,7 +118,7 @@ describe('POST /api/heatmap/collect — happy path', () => {
 // ── Authentication failures ───────────────────────────────────────────────────
 
 describe('POST /api/heatmap/collect — auth failures', () => {
-  test('returns 401 when storeId is missing', async () => {
+  test('returns 401 when siteId is missing', async () => {
     const payload = buildZeroPayload(16, 16);
     const res = await request(app)
       .post('/api/heatmap/collect')
@@ -129,7 +129,7 @@ describe('POST /api/heatmap/collect — auth failures', () => {
       .send(payload);
 
     expect(res.status).toBe(401);
-    expect(res.body.error).toMatch(/storeId/i);
+    expect(res.body.error).toMatch(/siteId/i);
   });
 
   test('returns 401 when Authorization header is missing', async () => {
@@ -137,7 +137,7 @@ describe('POST /api/heatmap/collect — auth failures', () => {
     const res = await request(app)
       .post('/api/heatmap/collect')
       .set('Content-Type', 'application/octet-stream')
-      .query({ storeId: STORE_ID, sessionId: SESSION_ID,
+      .query({ siteId: STORE_ID, sessionId: SESSION_ID,
                timestamp: TIMESTAMP, viewportWidth: '16', viewportHeight: '16' })
       .send(payload);
 
@@ -163,7 +163,7 @@ describe('POST /api/heatmap/collect — auth failures', () => {
       .post('/api/heatmap/collect')
       .set('Content-Type', 'application/octet-stream')
       .set('Authorization', 'Bearer wrong-token')
-      .query({ storeId: STORE_ID, sessionId: SESSION_ID,
+      .query({ siteId: STORE_ID, sessionId: SESSION_ID,
                timestamp: TIMESTAMP, viewportWidth: '16', viewportHeight: '16' })
       .send(payload);
 
@@ -182,7 +182,7 @@ describe('POST /api/heatmap/collect — oversized payload', () => {
       .post('/api/heatmap/collect')
       .set('Content-Type', 'application/octet-stream')
       .set('Authorization', `Bearer ${COLLECT_TOKEN}`)
-      .query({ storeId: STORE_ID, sessionId: SESSION_ID,
+      .query({ siteId: STORE_ID, sessionId: SESSION_ID,
                timestamp: TIMESTAMP, viewportWidth: '16', viewportHeight: '16' })
       .send(oversized);
 
@@ -211,7 +211,7 @@ describe('POST /api/heatmap/collect — decompression failures', () => {
       .post('/api/heatmap/collect')
       .set('Content-Type', 'application/octet-stream')
       .set('Authorization', `Bearer ${COLLECT_TOKEN}`)
-      .query({ storeId: STORE_ID, sessionId: SESSION_ID,
+      .query({ siteId: STORE_ID, sessionId: SESSION_ID,
                timestamp: TIMESTAMP, viewportWidth: '16', viewportHeight: '16' })
       .send(payload);
 
@@ -239,7 +239,7 @@ describe('POST /api/heatmap/collect — query param validation', () => {
       .post('/api/heatmap/collect')
       .set('Content-Type', 'application/octet-stream')
       .set('Authorization', `Bearer ${COLLECT_TOKEN}`)
-      .query({ storeId: STORE_ID, sessionId: 'not-a-uuid',
+      .query({ siteId: STORE_ID, sessionId: 'not-a-uuid',
                timestamp: TIMESTAMP, viewportWidth: '16', viewportHeight: '16' })
       .send(validPayload());
 
@@ -254,7 +254,7 @@ describe('POST /api/heatmap/collect — query param validation', () => {
       .post('/api/heatmap/collect')
       .set('Content-Type', 'application/octet-stream')
       .set('Authorization', `Bearer ${COLLECT_TOKEN}`)
-      .query({ storeId: STORE_ID, sessionId: uuidV1,
+      .query({ siteId: STORE_ID, sessionId: uuidV1,
                timestamp: TIMESTAMP, viewportWidth: '16', viewportHeight: '16' })
       .send(validPayload());
 
@@ -267,7 +267,7 @@ describe('POST /api/heatmap/collect — query param validation', () => {
       .post('/api/heatmap/collect')
       .set('Content-Type', 'application/octet-stream')
       .set('Authorization', `Bearer ${COLLECT_TOKEN}`)
-      .query({ storeId: STORE_ID, sessionId: SESSION_ID,
+      .query({ siteId: STORE_ID, sessionId: SESSION_ID,
                viewportWidth: '16', viewportHeight: '16' })
       .send(validPayload());
 
@@ -281,7 +281,7 @@ describe('POST /api/heatmap/collect — query param validation', () => {
       .post('/api/heatmap/collect')
       .set('Content-Type', 'application/octet-stream')
       .set('Authorization', `Bearer ${COLLECT_TOKEN}`)
-      .query({ storeId: STORE_ID, sessionId: SESSION_ID,
+      .query({ siteId: STORE_ID, sessionId: SESSION_ID,
                timestamp: TIMESTAMP, viewportWidth: '9999', viewportHeight: '16' })
       .send(validPayload());
 
@@ -297,7 +297,7 @@ describe('POST /api/heatmap/collect — query param validation', () => {
       .post('/api/heatmap/collect')
       .set('Content-Type', 'application/octet-stream')
       .set('Authorization', `Bearer ${COLLECT_TOKEN}`)
-      .query({ storeId: STORE_ID, sessionId: SESSION_ID,
+      .query({ siteId: STORE_ID, sessionId: SESSION_ID,
                timestamp: TIMESTAMP, viewportWidth: '32', viewportHeight: '32' })
       .send(payload);
 

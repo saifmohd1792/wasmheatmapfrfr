@@ -25,11 +25,11 @@ import init, {
   record_click,
   record_move,
   get_grid_data,
-} from '../../../packages/engine-wasm/pkg';
+} from '../../../../packages/engine-wasm/pkg';
 
 // ── Type helpers ──────────────────────────────────────────────────────────────
 
-type MockFn = jest.MockedFunction<(...args: unknown[]) => unknown>;
+type MockFn = jest.Mock;
 
 // ── Shared setup ──────────────────────────────────────────────────────────────
 
